@@ -1,0 +1,307 @@
+/// Runs the compiler and writes down every file it opened, looked for or started.
+///
+/// A seccomp filter stops the compiler, and all it starts, at the calls that take a path, and at no other. Whatever the
+/// result depends on is therefore known, not guessed: sources, crates, the linker and what it links, a file that a
+/// procedural macro reads without telling anyone, and the places that were looked in and were empty.
+///
+/// It runs where the checkout is mounted at one fixed place, the same for every checkout, so that nothing it makes can
+/// say where it was made, and rustc's incremental state fits any of them.
+namespace prebuilt.watch
+
+/// How one call names its path.
+@derive(Copy, Eq)
+pub enum Call { Open, Open2, Look, Make, Move, Start, Net }
+
+@derive(Copy)
+pub struct Trap {
+    nr: u64
+    call: Call
+    /// Which argument is the path. The one before it is the folder it is relative to, when `at`.
+    path: u64
+    at: bool
+    /// The argument with the flags, for the calls that can name an open file by an empty path, or 9.
+    flags: u64 = 9
+}
+
+/// x86-64's calls.
+pub fn traps() -> Vec<Trap> {
+    [
+        Trap { nr: 2, call: .Open, path: 0, at: false, flags: 1 }
+        Trap { nr: 257, call: .Open, path: 1, at: true, flags: 2 }
+        Trap { nr: 437, call: .Open2, path: 1, at: true, flags: 2 }
+        Trap { nr: 85, call: .Make, path: 0, at: false }
+        Trap { nr: 4, call: .Look, path: 0, at: false }
+        Trap { nr: 6, call: .Look, path: 0, at: false }
+        Trap { nr: 21, call: .Look, path: 0, at: false }
+        Trap { nr: 89, call: .Look, path: 0, at: false }
+        Trap { nr: 262, call: .Look, path: 1, at: true, flags: 3 }
+        Trap { nr: 332, call: .Look, path: 1, at: true, flags: 2 }
+        Trap { nr: 267, call: .Look, path: 1, at: true }
+        Trap { nr: 269, call: .Look, path: 1, at: true }
+        Trap { nr: 439, call: .Look, path: 1, at: true }
+        Trap { nr: 83, call: .Make, path: 0, at: false }
+        Trap { nr: 258, call: .Make, path: 1, at: true }
+        Trap { nr: 88, call: .Make, path: 1, at: false }
+        Trap { nr: 266, call: .Make, path: 2, at: true }
+        Trap { nr: 82, call: .Move, path: 1, at: false }
+        Trap { nr: 264, call: .Move, path: 3, at: true }
+        Trap { nr: 316, call: .Move, path: 3, at: true }
+        Trap { nr: 86, call: .Make, path: 1, at: false }
+        Trap { nr: 265, call: .Make, path: 3, at: true }
+        Trap { nr: 59, call: .Start, path: 0, at: false }
+        Trap { nr: 322, call: .Start, path: 1, at: true }
+        Trap { nr: 42, call: .Net, path: 0, at: false }
+    ]
+}
+
+const EMPTY_PATH: u32 = 0x1000
+const X86_64: u32 = 0xC000003E
+
+fn step(mut out: std.bytes.Bytes, code: u16, yes: u8, no: u8, k: u32) {
+    out.push_u16_le(code)
+    out.push_byte(yes)
+    out.push_byte(no)
+    out.push_u32_le(k)
+}
+
+/// The filter: stop at the calls in `traps`, let every other pass at full speed.
+pub fn filter(traps: Vec<Trap>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    step(mut out, 0x20u16, 0u8, 0u8, 4)
+    step(mut out, 0x15u16, 1u8, 0u8, X86_64)
+    step(mut out, 0x06u16, 0u8, 0u8, 0x7fff0000)
+    for t in traps {
+        // a look by an empty path is at a file that is open already
+        let bare = t.call == .Look && t.flags != 9
+        step(mut out, 0x20u16, 0u8, 0u8, 0)
+        step(mut out, 0x15u16, 0u8, if bare { 4u8 } else { 1u8 }, t.nr.to_u32())
+        if bare {
+            step(mut out, 0x20u16, 0u8, 0u8, (16 + t.flags * 8).to_u32())
+            step(mut out, 0x45u16, 1u8, 0u8, EMPTY_PATH)
+        }
+        step(mut out, 0x06u16, 0u8, 0u8, 0x7ff00000)
+        if bare { step(mut out, 0x06u16, 0u8, 0u8, 0x7fff0000) }
+    }
+    step(mut out, 0x06u16, 0u8, 0u8, 0x7fff0000)
+    out
+}
+
+/// What the compiler did with a path, as it was at that moment.
+@derive(Copy, Eq)
+pub enum Did { Read, Listed, Saw, Missed, Started, Wrote }
+
+pub fn Did.letter(d: Did) -> str {
+    match d { .Read => "R", .Listed => "D", .Saw => "S", .Missed => "A", .Started => "X", .Wrote => "W" }
+}
+
+/// All that was seen, each path once, in order.
+pub struct Seen {
+    paths: Map<str, Did>
+    /// Folders it made itself. What is in them is its own business.
+    own: Vec<str>
+    /// It talked to a socket: nobody can say what it heard.
+    net: bool
+}
+
+fn Seen.note(mut s: Seen, path: str, did: Did) {
+    for o in s.own {
+        if path.starts_with(o) { return }
+    }
+    match s.paths.lookup(path) {
+        .None => s.paths.insert(path.clone(), did),
+        .Some(was) => {
+            // the first thing it saw is what counts, but reading asks more than looking, and writing more than both
+            if was == .Wrote { return }
+            if did == .Wrote || did == .Read && was == .Saw || did == .Started && was != .Missed {
+                s.paths.insert(path.clone(), did)
+            }
+        }
+    }
+}
+
+/// The text at `at` in the memory of `pid`, up to its zero.
+fn text(pid: i32, at: u64) -> Option<str> needs { std.os.Libc, prebuilt.os.Sys } {
+    if at == 0 { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0u8)
+    let n = peek(pid, at, mut buf)
+    let end = std.bytes.find_byte(buf, 0, n, 0u8)
+    if end >= n { return .None }
+    try { Option.Some(std.text.from_utf8_slice(buf[0..end])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Copies from the memory of `pid`, and says how much.
+fn peek(pid: i32, at: u64, mut into: Vec<u8>) -> u64 needs { std.os.Libc, prebuilt.os.Sys } {
+    let fd = std.os.Libc.open("/proc/$pid/mem", 0x80000, 0u32) ?? -1
+    if fd < 0 { return 0 }
+    let got = std.os.Libc.pread(fd, mut into, at.to_i64()) ?? 0
+    let _ = prebuilt.os.Sys.close(fd)
+    got.to_u64()
+}
+
+/// The whole path of `name` for `pid`: names are relative to the folder open as `dir`, or to where the process stands.
+fn whole(pid: i32, dir: Option<i32>, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with("/") { return .Some(std.path.normalize(name)) }
+    let from = match dir { .Some(fd) if fd >= 0 => "/proc/$pid/fd/$fd", _ => "/proc/$pid/cwd" }
+    try { Option.Some(std.path.normalize("${std.sys.Fs.read_link(from)?}/$name")) } catch { _ => .None }
+}
+
+/// What stands at a path now, by its kind.
+pub fn kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try { Option.Some(prebuilt.store.stat(path)?.kind) } catch { _ => .None }
+}
+
+const CONT: i64 = 7
+const SEIZE: i64 = 0x4206
+const LISTEN: i64 = 0x4208
+const SYSCALL: i64 = 0x420e
+/// Follow threads, forks and exec, stop for the filter, and end what is watched when the watcher ends.
+const OPTIONS: u64 = 0x10009e
+
+/// One stop of `pid` at a call of the filter.
+fn look(pid: i32, traps: Vec<Trap>, mut info: Vec<u8>, mut seen: Seen)
+    needs { std.os.Libc, std.sys.Fs, prebuilt.os.Sys } {
+    let at = prebuilt.os.Sys.place(mut info, 0, 0)
+    let got = prebuilt.os.Sys.ptrace(SYSCALL, pid, 88, at) ?? 0
+    if got <= 0 { return }
+    let nr = std.bytes.load_u64_le(info, 24)
+    let trap = traps[0]
+    let known = false
+    for t in traps { if t.nr == nr { trap = t; known = true } }
+    if !known { return }
+    if trap.call == .Net { seen.net = true; return }
+    let path_at = std.bytes.load_u64_le(info, 32 + trap.path * 8)
+    let .Some(name) = text(pid, path_at) else { return }
+    if name.is_empty() { return }
+    let dir: Option<i32> = if trap.at { .Some(std.bytes.load_u32_le(info, 32 + (trap.path - 1) * 8).to_i32()) } else { .None }
+    let .Some(path) = whole(pid, dir, name) else { return }
+    if path.starts_with("/proc/") || path.starts_with("/dev/") || path.starts_with("/sys/") { return }
+    let flags: u64 = 0
+    if trap.call == .Open { flags = std.bytes.load_u64_le(info, 32 + trap.flags * 8) & 0xffffffff }
+    if trap.call == .Open2 {
+        let how: Vec<u8> = Vec.filled<u8>(8, 0u8)
+        let _ = peek(pid, std.bytes.load_u64_le(info, 32 + trap.flags * 8), mut how)
+        flags = std.bytes.load_u64_le(how, 0)
+    }
+    // O_WRONLY, O_RDWR, O_CREAT
+    if trap.call == .Make || trap.call == .Move || flags & 0x43 != 0 {
+        // a folder of its own, or a file moved into its place
+        if trap.call == .Make && kind(path).is_none() { seen.own.push("$path/") }
+        seen.note(path, .Wrote)
+        return
+    }
+    let did = match kind(path) {
+        .None => Did.Missed,
+        .Some(k) => match trap.call {
+            .Look => Did.Saw,
+            .Start => Did.Started,
+            _ => if k == .Dir { Did.Listed } else { Did.Read },
+        },
+    }
+    seen.note(path, did)
+}
+
+/// How the compiler ended: its exit code, or 128 and the signal.
+pub fn ended(status: i32) -> u8 {
+    if status & 0x7f == 0 { ((status >> 8) & 0xff).to_u8() } else { (128 + (status & 0x7f)).to_u8() }
+}
+
+/// Follows `main` and all it starts until it ends.
+fn follow(main: i32, mut seen: Seen) -> u8
+    needs { std.os.Libc, std.sys.Fs, prebuilt.os.Sys } fails { std.os.Errno } {
+    let traps = traps()
+    let info: Vec<u8> = Vec.filled<u8>(88, 0u8)
+    let status = prebuilt.os.Status { value: 0 }
+    while true {
+        // __WALL: threads too
+        let pid = try { prebuilt.os.Sys.waitpid(-1, mut status, 0x40000000)? } catch {
+            std.os.Errno { code } => if code == 4 { continue } else { fail std.os.Errno { code } },
+        }
+        let s = status.value
+        if s & 0xff != 0x7f {
+            if pid == main { return ended(s) }
+            continue
+        }
+        let signal = (s >> 8) & 0xff
+        let event = s >> 16
+        if event == 7 { look(pid, traps, mut info, mut seen) }
+        // a process that was told to stop stays stopped; every other signal is passed on
+        let stopped = event == 128 && signal != 5
+        let pass = if event == 0 { signal.to_u64() } else { 0 }
+        let _ = prebuilt.os.Sys.ptrace(if stopped { LISTEN } else { CONT }, pid, 0, pass) ?? 0
+    }
+    0
+}
+
+/// Where the compiler runs.
+pub struct Where {
+    /// The folder that is mounted at `at`, or none when it runs where it was called.
+    root: Option<str>
+    at: str
+    cwd: str
+}
+
+/// Writes to a file of the kernel's.
+fn tell(path: str, what: str) needs { std.os.Libc, prebuilt.os.Sys } fails { std.os.Errno } {
+    let fd = std.os.Libc.open(path, 1, 0u32)?
+    defer prebuilt.os.Sys.close(fd)
+    let _ = std.os.Libc.write(fd, what)?
+}
+
+/// A mount that this process and what it starts see, and nobody else.
+fn settle(w: Where) needs { std.os.Libc, prebuilt.os.Sys } fails { std.os.Errno } {
+    if w.root is .Some(root) {
+        let uid = prebuilt.os.Sys.getuid()
+        let gid = prebuilt.os.Sys.getgid()
+        // CLONE_NEWUSER and CLONE_NEWNS
+        let _ = prebuilt.os.Sys.unshare(0x10020000)?
+        tell("/proc/self/setgroups", "deny")?
+        tell("/proc/self/uid_map", "$uid $uid 1")?
+        tell("/proc/self/gid_map", "$gid $gid 1")?
+        // MS_REC and MS_PRIVATE, then MS_BIND and MS_REC
+        let _ = prebuilt.os.Sys.mount(c("none"), c("/"), c("none"), 0x44000, 0)?
+        let _ = prebuilt.os.Sys.mount(c(root), c(w.at), c("none"), 0x5000, 0)?
+    }
+    let _ = prebuilt.os.Sys.chdir(c(w.cwd))?
+}
+
+fn c(s: str) -> Vec<u8> { prebuilt.os.cstr(s) }
+
+/// Runs `argv` with `env` and says how it ended and what it saw.
+pub fn run(argv: Vec<str>, move env: std.sys.EnvMap, w: Where) -> (u8, Seen)
+    needs { std.os.Libc, std.sys.Fs, std.sys.ProcSys, prebuilt.os.Sys } fails { std.os.Errno, std.sys.IoError } {
+    // killed with whoever asked
+    let _ = prebuilt.os.Sys.prctl(1, 9, 0, 0, 0)?
+    settle(w)?
+    let ends = prebuilt.os.Pair { read: -1, write: -1 }
+    let _ = prebuilt.os.Sys.pipe(mut ends)?
+    let steps = filter(traps()).into_vec()
+    let program = std.bytes.Bytes.with_capacity(16)
+    program.push_u64_le(steps.len() / 8)
+    program.push_u64_le(prebuilt.os.Sys.place(mut steps, 0, 0))
+    let program = program.into_vec()
+    let pid = prebuilt.os.Sys.fork()?
+    if pid == 0 {
+        // the compiler's side: wait until it is watched, then turn the filter on
+        try {
+            let _ = prebuilt.os.Sys.close(ends.write)
+            let one: Vec<u8> = [0u8]
+            let _ = std.os.Libc.read(ends.read, mut one)?
+            let _ = prebuilt.os.Sys.close(ends.read)
+            let _ = prebuilt.os.Sys.prctl(38, 1, 0, 0, 0)?
+            let _ = prebuilt.os.Sys.prctl(22, 2, prebuilt.os.Sys.place(mut program, 0, 0), 0, 0)?
+            std.sys.exec_replace(argv[0], argv, env)?
+        } catch { std.os.Errno { .. } => () }
+        keep(steps)
+        keep(program)
+        prebuilt.os.Sys.leave(127)
+    }
+    let _ = prebuilt.os.Sys.close(ends.read)
+    let _ = prebuilt.os.Sys.ptrace(SEIZE, pid, 0, OPTIONS)?
+    let _ = prebuilt.os.Sys.close(ends.write)
+    let seen = Seen { paths: Map.new<str, Did>(), own: [], net: false }
+    let code = follow(pid, mut seen)?
+    (code, seen)
+}
+
+/// The filter's steps, which only the kernel reads, live until here.
+fn keep(_steps: Vec<u8>) {}

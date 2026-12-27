@@ -1,0 +1,287 @@
+/// The store: files by what is in them, and the notes about them.
+///
+///     ~/.cache/prebuilt/sets/KEY/SET      what one kind of compile reads: paths, not contents
+///     ~/.cache/prebuilt/results/KEY       what a compile made, by the contents of all it read
+///     ~/.cache/prebuilt/out/HASH/         what build scripts made, at a place that is the same for every checkout
+///     ~/.cache/prebuilt/known             the hash of each file by its inode and times, a table of fixed size
+///     DISK/.prebuilt/files/HASH           the files, one store on each disk, since blocks are shared only within a disk
+///     DISK/.prebuilt/states/KEY/N/        rustc's incremental state
+///
+/// A file appears under its name only whole: it is written beside it and renamed. Nothing in the store is ever changed.
+namespace prebuilt.store
+
+/// All that reading and writing files takes.
+pub bundle Disk = { std.sys.Fs, std.os.Libc, prebuilt.os.Sys }
+
+pub struct Store {
+    /// The notes, in the user's cache.
+    home: str
+    /// The files, on the disk of the checkout that is built.
+    disk: str
+    /// The stores on other disks.
+    others: Vec<str>
+}
+
+/// A file's hash.
+pub fn hex(h: [u8; 32]) -> str { std.enc.hex_32(h) }
+
+/// Tells one name for a temporary file from another.
+pub fn temp(base: str) -> str {
+    "$base.${std.os.current_pid()}-${std.perf.now_ns()}~"
+}
+
+/// What stands at a path, behind any links.
+pub fn stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Writes a small file whole.
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let t = temp(path)
+    std.sys.write_text(t, text)?
+    std.sys.Fs.rename(t, path)?
+}
+
+// ---- the table of hashes that are known ----
+
+const SLOTS: u64 = 0x80000
+
+/// A file as the disk tells it apart from every other file and from itself before a change. Any change to what is in a
+/// file moves its change time, which no program can set.
+fn mark(st: std.sys.Stat) -> [u8; 32] {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_u64_le(st.dev)
+    b.push_u64_le(st.inode)
+    b.push_u64_le(st.len)
+    b.push_u64_le(st.modified.ns.to_u64())
+    b.push_u64_le(st.changed.ns.to_u64())
+    std.hash.blake3(b)
+}
+
+fn slot(m: [u8; 32]) -> i64 { ((std.bytes.load_u64_le(m, 0) % SLOTS) * 64).to_i64() }
+
+/// 16 bytes of the mark, the hash, and 16 bytes that only fit these two, so that a torn write is nobody's hash.
+fn row(m: [u8; 32], h: [u8; 32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes(m[0..16])
+    b.push_bytes(h)
+    let seal = std.hash.blake3(b)
+    b.push_bytes(seal[0..16])
+    b
+}
+
+/// The files whose hashes are known, open for as long as one command runs.
+pub struct Known { priv fd: i32 }
+
+pub fn Known.open(s: Store) -> Known needs { std.os.Libc } {
+    // O_RDWR, O_CREAT, O_CLOEXEC
+    Known { fd: std.os.Libc.open("${s.home}/known", 0x80042, 0x180u32) ?? -1 }
+}
+
+fn Known.find(k: Known, m: [u8; 32]) -> Option<[u8; 32]> needs { std.os.Libc } {
+    if k.fd < 0 { return .None }
+    let got: Vec<u8> = Vec.filled<u8>(64, 0u8)
+    let n = std.os.Libc.pread(k.fd, mut got, slot(m)) ?? 0
+    if n != 64 || !std.bytes.eq(got[0..16], m[0..16]) { return .None }
+    let h: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut h, got[16..48])
+    if !std.bytes.eq(row(m, h).view_of(), got) { return .None }
+    .Some(h)
+}
+
+/// Remembers a hash. `sure` is for a file that this program has just put there itself.
+fn Known.learn(k: Known, st: std.sys.Stat, h: [u8; 32], now: i64, sure: bool) needs { std.os.Libc, prebuilt.os.Sys } {
+    // a change within the same tick of the clock as the last would not show
+    if k.fd < 0 || !sure && now - st.changed.ns < 50000000 { return }
+    let m = mark(st)
+    let _ = prebuilt.os.Sys.pwrite(k.fd, row(m, h).view_of(), slot(m)) ?? 0
+}
+
+/// The hash of what is in a file, or none when it can't be read or changes meanwhile.
+pub fn Known.hash(k: Known, path: str) -> Option<[u8; 32]> needs { Disk, std.sys.Clock } {
+    let st = try { stat(path)? } catch { _ => return .None }
+    if st.kind != .File { return .None }
+    if k.find(mark(st)) is .Some(h) { return .Some(h) }
+    let now = std.sys.Clock.wall().ns
+    let .Some(h) = read_hash(path) else { return .None }
+    let after = try { stat(path)? } catch { _ => return .None }
+    if after != st { return .None }
+    k.learn(st, h, now, false)
+    .Some(h)
+}
+
+fn read_hash(path: str) -> Option<[u8; 32]> needs { std.os.Libc, prebuilt.os.Sys } {
+    let fd = std.os.Libc.open(path, 0x80000, 0u32) ?? -1
+    if fd < 0 { return .None }
+    defer prebuilt.os.Sys.close(fd)
+    let h = std.hash.Blake3.new()
+    let buf: Vec<u8> = Vec.filled<u8>(1048576, 0u8)
+    while true {
+        let n = std.os.Libc.read(fd, mut buf) ?? -1
+        if n < 0 { return .None }
+        if n == 0 { break }
+        h.update(buf[0..n.to_u64()])
+    }
+    .Some(h.finish())
+}
+
+// ---- files ----
+
+/// Makes `to` a file with the same content as `from`, that shares its blocks where the disk can.
+pub fn clone_file(from: str, to: str, mode: u32) needs { Disk } fails { std.os.Errno } {
+    let src = std.os.Libc.open(from, 0x80000, 0u32)?
+    defer prebuilt.os.Sys.close(src)
+    // O_WRONLY, O_CREAT, O_EXCL, O_CLOEXEC
+    let dst = std.os.Libc.open(to, 0x800c1, 0x180u32)?
+    defer prebuilt.os.Sys.close(dst)
+    errdefer std.os.unlink_bytes_quiet(std.bytes.of_str(to))
+    let shared = try { let _ = prebuilt.os.Sys.ioctl(dst, 0x40049409, src.to_u64())?; true } catch { _ => false }
+    if !shared {
+        let buf: Vec<u8> = Vec.filled<u8>(1048576, 0u8)
+        while true {
+            let n = std.os.Libc.read(src, mut buf)?
+            if n == 0 { break }
+            let at: u64 = 0
+            while at < n.to_u64() { at = at + std.os.Libc.write(dst, buf[at..n.to_u64()])?.to_u64() }
+        }
+    }
+    let _ = prebuilt.os.Sys.fchmod(dst, mode)?
+}
+
+fn Store.path(s: Store, hash: str) -> str { "${s.disk}/files/${hash[0..2]}/$hash" }
+
+/// Puts a file into the store, and says its hash. What is hashed is the store's own copy.
+pub fn Store.keep(s: Store, k: Known, path: str) -> str
+    needs { Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let t = temp("${s.disk}/files/new")
+    clone_file(path, t, 0x100u32)?
+    let .Some(h) = read_hash(t) else { fail std.os.Errno { code: 5 } }
+    let name = hex(h)
+    let to = s.path(name)
+    if exists(to) {
+        // it is wanted again: the tidying goes by age
+        std.sys.Fs.remove(t)?
+        touch(to)
+    } else {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? s.disk)?
+        std.sys.Fs.rename(t, to)?
+    }
+    // the file it came from has the same content, unless it changed since, and then its times did
+    name
+}
+
+/// Where a file of the store is, brought here from another disk when it is only there.
+fn Store.find(s: Store, hash: str, len: u64) -> Option<str> needs { Disk } {
+    let here = s.path(hash)
+    if size(here) is .Some(n) && n == len { return .Some(here) }
+    for o in s.others {
+        let there = "$o/files/${hash[0..2]}/$hash"
+        if size(there) is .Some(n) && n == len {
+            let t = temp("${s.disk}/files/new")
+            let brought = try {
+                std.sys.Fs.make_dir_all(std.path.parent(here) ?? s.disk)?
+                clone_file(there, t, 0x100u32)?
+                std.sys.Fs.rename(t, here)?
+                true
+            } catch { _ => false }
+            if brought { return .Some(here) }
+            return .Some(there)
+        }
+    }
+    .None
+}
+
+fn size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try { Option.Some(stat(path)?.len) } catch { _ => .None }
+}
+
+/// Brings a file's age to now.
+pub fn touch(path: str) needs { std.os.Libc, prebuilt.os.Sys } {
+    let _ = prebuilt.os.Sys.utimensat(-100, prebuilt.os.cstr(path), 0, 0) ?? 0
+}
+
+/// One file that a compile made.
+pub struct Made { name: str, hash: str, len: u64, mode: u32, text: bool }
+
+/// Puts a stored file in its place, in one step.
+pub fn Store.give(s: Store, k: Known, m: Made, to: str) -> bool needs { Disk, std.sys.Clock } {
+    let .Some(from) = s.find(m.hash, m.len) else { return false }
+    let t = temp(to)
+    try {
+        clone_file(from, t, m.mode)?
+        std.sys.Fs.rename(t, to)?
+        let h: [u8; 32] = [0u8; 32]
+        let _ = std.enc.hex_decode(m.hash, mut h)?
+        k.learn(stat(to)?, h, 0, true)
+        true
+    } catch { _ => false }
+}
+
+/// A stored text.
+pub fn Store.text(s: Store, hash: str, len: u64) -> Option<str> needs { Disk } {
+    let .Some(p) = s.find(hash, len) else { return .None }
+    try { Option.Some(std.sys.Fs.read_text(p)?) } catch { _ => .None }
+}
+
+/// Keeps a text.
+pub fn Store.keep_text(s: Store, k: Known, text: str) -> str
+    needs { Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let name = hex(std.hash.blake3(text))
+    let to = s.path(name)
+    if exists(to) { touch(to) } else {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? s.disk)?
+        put(to, text)?
+    }
+    name
+}
+
+// ---- where the stores are ----
+
+fn dev(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try { Option.Some(stat(path)?.dev) } catch { _ => .None }
+}
+
+/// The highest folder above `path` on the same disk that we may write in.
+fn top(path: str) -> str needs { std.sys.Fs, prebuilt.os.Sys } {
+    let best = path.clone()
+    let here = dev(path)
+    let at = path.clone()
+    while at != "/" {
+        at = std.path.parent(at) ?? "/"
+        if dev(at) != here { break }
+        // W_OK and X_OK
+        let mine = try { let _ = prebuilt.os.Sys.access(prebuilt.os.cstr(at), 3)?; true } catch { _ => false }
+        if mine { best = at.clone() }
+    }
+    best
+}
+
+/// The stores for a build in `target`.
+pub fn open(home: str, target: str) -> Store needs { Disk } fails { std.sys.IoError } {
+    for d in ["sets", "results", "out", "locks", "ws"] { std.sys.Fs.make_dir_all("$home/$d")? }
+    let list = try { std.sys.Fs.read_text("$home/disks")? } catch { _ => "" }
+    let disks: Vec<str> = [home.clone()]
+    for l in list.lines() { if !l.is_empty() { disks.push(l.clone()) } }
+    let here = dev(target)
+    let found: Option<str> = .None
+    let others: Vec<str> = []
+    for d in disks {
+        if dev(d) == here && found.is_none() { found = .Some(d.clone()) } else { others.push(d.clone()) }
+    }
+    let disk = match found {
+        .Some(d) => d,
+        .None => {
+            let d = "${top(target)}/.prebuilt"
+            std.sys.Fs.make_dir_all(d)?
+            put("$home/disks", "$list$d\n")?
+            d
+        }
+    }
+    if !exists("$disk/states") {
+        std.sys.Fs.make_dir_all("$disk/files")?
+        std.sys.Fs.make_dir_all("$disk/states")?
+    }
+    Store { home: home.clone(), disk, others }
+}

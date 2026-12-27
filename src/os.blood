@@ -1,0 +1,42 @@
+/// The few calls into Linux that std doesn't have, and thin names for them.
+namespace prebuilt.os
+
+@repr(C)
+@derive(Copy)
+pub struct Status { value: i32 }
+
+@repr(C)
+@derive(Copy)
+pub struct Pair { read: i32, write: i32 }
+
+pub extern service Sys {
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn ptrace(req: i64, pid: i32, addr: u64, data: u64) -> i64 fails { std.os.Errno } = "ptrace"
+    fn waitpid(pid: i32, mut status: Status, options: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn prctl(op: i32, a: u64, b: u64, c: u64, d: u64) -> i32 fails { std.os.Errno } = "prctl"
+    fn unshare(flags: i32) -> i32 fails { std.os.Errno } = "unshare"
+    fn mount(@ptr src: [u8], @ptr dst: [u8], @ptr kind: [u8], flags: u64, data: u64) -> i32 fails { std.os.Errno } = "mount"
+    fn chdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "chdir"
+    fn ioctl(fd: i32, request: u64, ...arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn pipe(mut ends: Pair) -> i32 fails { std.os.Errno } = "pipe"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn close(fd: i32) -> i32 = "close"
+    fn kill(pid: i32, signal: i32) -> i32 = "kill"
+    fn fchmod(fd: i32, mode: u32) -> i32 fails { std.os.Errno } = "fchmod"
+    fn pwrite(fd: i32, bytes: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
+    fn utimensat(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn getuid() -> u32 = "getuid"
+    fn getgid() -> u32 = "getgid"
+    fn getppid() -> i32 = "getppid"
+    fn leave(code: i32) = "_exit"
+    /// `memcpy` of no bytes: it returns where the buffer is, for the structs of the kernel that hold a pointer.
+    fn place(@ptr mut b: [u8], from: u64, n: u64) -> u64 = "memcpy"
+}
+
+/// A path as C reads it.
+pub fn cstr(s: str) -> Vec<u8> {
+    let v = std.bytes.of_str(s)
+    v.push(0u8)
+    v
+}

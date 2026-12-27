@@ -1,0 +1,108 @@
+/// Keeps the store within its bounds. What was used last stays.
+namespace prebuilt.tidy
+
+/// Gigabytes that a store may take on its disk.
+const MOST: u64 = 30
+const EVERY: i64 = 600000000000
+const HOUR: i64 = 3600000000000
+const MONTH: i64 = 2592000000000000
+
+/// Tidies in the background, when nobody did for ten minutes.
+pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
+    let stamp = "${s.disk}/tidied"
+    let now = std.sys.Clock.wall().ns
+    let last = try { std.sys.Fs.stat(stamp)?.modified.ns } catch { _ => 0 }
+    if now - last < EVERY { return }
+    try { std.sys.write_text(stamp, "")? } catch { _ => return }
+    let pid = prebuilt.os.Sys.fork() ?? -1
+    if pid != 0 { return }
+    // cargo waits until nobody holds what the compiler writes to
+    for fd in 0i32..256i32 { let _ = prebuilt.os.Sys.close(fd) }
+    let _ = tidy(s, limit(std.sys.Env.snapshot())) ?? 0
+    prebuilt.os.Sys.leave(0)
+}
+
+pub fn limit(env: std.sys.EnvMap) -> u64 {
+    (std.num.parse_u64(env.get("PREBUILT_GB") ?? "") ?? MOST) * 1000000000
+}
+
+struct Thing { used: i64, path: str, hashes: Vec<str>, own: u64, tree: bool }
+
+/// The bytes that a folder's files take.
+fn weigh(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in try { std.fs_ops.walk_dir(dir)? } catch { _ => return 0 } {
+        if !e.is_dir { n = n + (try { std.sys.Fs.stat(e.path)?.len } catch { _ => 0 }) }
+    }
+    n
+}
+
+/// Takes away what was used longest ago until the store fits in `most`, and says how many bytes went.
+pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Disk, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    let files: Map<str, (u64, i64)> = Map.new<str, (u64, i64)>()
+    let total: u64 = 0
+    for d in std.sys.Fs.list("${s.disk}/files")? {
+        if d.kind != .Dir {
+            // what somebody who was killed was writing
+            let old = try { now - std.sys.Fs.stat("${s.disk}/files/${d.name}")?.changed.ns > HOUR } catch { _ => false }
+            if old { std.sys.Fs.remove("${s.disk}/files/${d.name}") ?? () }
+            continue
+        }
+        for f in std.sys.Fs.list("${s.disk}/files/${d.name}")? {
+            let st = try { std.sys.Fs.stat("${s.disk}/files/${d.name}/${f.name}")? } catch { _ => continue }
+            files.insert(f.name.clone(), (st.len, st.changed.ns))
+            total = total + st.len
+        }
+    }
+    let things: Vec<Thing> = []
+    for a in std.sys.Fs.list("${s.disk}/states")? {
+        for n in std.sys.Fs.list("${s.disk}/states/${a.name}")? {
+            let path = "${s.disk}/states/${a.name}/${n.name}"
+            let st = try { std.sys.Fs.stat(path)? } catch { _ => continue }
+            if n.name.ends_with("~") { if now - st.changed.ns > HOUR { prebuilt.wrap.remove(path) }; continue }
+            let own = weigh(path)
+            total = total + own
+            things.push(Thing { used: st.modified.ns, path, hashes: [], own, tree: true })
+        }
+    }
+    for r in std.sys.Fs.list("${s.home}/results")? {
+        let path = "${s.home}/results/${r.name}"
+        let st = try { std.sys.Fs.stat(path)? } catch { _ => continue }
+        let hashes: Vec<str> = []
+        for l in (std.sys.Fs.read_text(path) ?? "").lines() {
+            for w in l.split(" ") { if w.len() == 64 { hashes.push(w.clone()) } }
+        }
+        things.push(Thing { used: st.modified.ns, path, hashes, own: 0, tree: false })
+    }
+    for d in ["out", "sets"] {
+        for o in std.sys.Fs.list("${s.home}/$d")? {
+            let path = "${s.home}/$d/${o.name}"
+            let old = try { now - std.sys.Fs.stat(path)?.modified.ns > MONTH } catch { _ => false }
+            if old { prebuilt.wrap.remove(path) }
+        }
+    }
+    if total <= most { return 0 }
+    // down to nine tenths, so that the next result doesn't tidy again
+    let room = most / 10 * 9
+    things.sort_by { (a: Thing, b: Thing) -> std.Ordering => b.used.cmp(a.used) }
+    let kept: Map<str, bool> = Map.new<str, bool>()
+    let sum: u64 = 0
+    let full = false
+    for t in things {
+        let more = t.own
+        for h in t.hashes { if !kept.contains(h) { if files.lookup(h) is .Some(f) { more = more + f.0 } } }
+        if sum + more > room { full = true }
+        if full {
+            if t.tree { prebuilt.wrap.remove(t.path) } else { std.sys.Fs.remove(t.path) ?? () }
+        } else {
+            sum = sum + more
+            for h in t.hashes { kept.insert(h.clone(), true) }
+        }
+    }
+    files.for_each { name, f =>
+        // a new one may belong to a result that is being written
+        if !kept.contains(name) && now - f.1 > HOUR / 6 { std.sys.Fs.remove("${s.disk}/files/${name[0..2]}/$name") ?? () }
+    }
+    total - sum
+}

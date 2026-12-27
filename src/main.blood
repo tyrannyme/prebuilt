@@ -1,0 +1,12 @@
+/// Compile once, on this computer, whatever the checkout.
+namespace prebuilt
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    provide { std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
+        if args.len() > 5 && args[0] == ":watch" { return prebuilt.wrap.watch(args) }
+        // cargo names the compiler first
+        if args.len() > 0 && args[0].contains("/") || args.len() > 1 && args[0] == "rustc" { return prebuilt.wrap.run(args) }
+        0
+    }
+}

@@ -1,0 +1,172 @@
+/// What a compile depends on, and so by what name its result is kept.
+///
+/// The first time, the compiler is watched, and the paths of all it read become a set: names, not contents. From then on a
+/// set asks its questions of any checkout before the compiler starts, and the answers are the key of the result: the hash
+/// of each file, that a place is still empty, what a folder lists, which program a name means.
+namespace prebuilt.key
+
+/// Counts in every key, so that another way of making results never meets the old ones.
+const VERSION: str = "prebuilt 1"
+
+/// The first key: the compiler, what it was asked, and the variables that are cargo's and rustc's.
+pub fn asked(c: prebuilt.call.Call, p: prebuilt.call.Places, env: std.sys.EnvMap) -> str {
+    let b = std.bytes.Bytes.with_capacity(8192)
+    b.push_str(VERSION)
+    for a in c.argv {
+        b.push_byte(0u8)
+        b.push_str(p.common(a))
+    }
+    b.push_str("\0\0")
+    b.push_str(p.common(c.cwd))
+    for line in variables(p, env, .Counts) {
+        b.push_byte(0u8)
+        b.push_str(line)
+    }
+    prebuilt.store.hex(std.hash.blake3(b))
+}
+
+@derive(Copy, Eq)
+enum Which { Counts, Rest }
+
+fn variables(p: prebuilt.call.Places, env: std.sys.EnvMap, which: Which) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in env.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        let mine = match which {
+            .Counts => prebuilt.call.counts(name),
+            .Rest => !prebuilt.call.counts(name) && !prebuilt.call.idle(name),
+        }
+        if mine { out.push("$name=${p.common(std.text.from_utf8_lossy(e.value))}") }
+    }
+    out.sort()
+    out
+}
+
+/// Names the variables a linker and what it starts listen to.
+fn linker_hears() -> [str; 12] {
+    ["LIBRARY_PATH", "LD_RUN_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "GCC_COMPARE_DEBUG", "LDEMULATION", "COLLECT_NO_DEMANGLE"
+        "MOLD_JOBS", "MOLD_REPRO", "LD_LIBRARY_PATH_64", "SOURCE_DATE_EPOCH", "ZERO_AR_DATE"]
+}
+
+/// Everything of the machine and the build that a set asks about.
+pub struct Here {
+    k: prebuilt.store.Known
+    p: prebuilt.call.Places
+    env: std.sys.EnvMap
+}
+
+/// Where a program's name leads by the search path.
+fn which(name: str, env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+    for d in (env.get("PATH") ?? "").split(":") {
+        if !d.is_empty() && prebuilt.store.exists("$d/$name") { return "$d/$name" }
+    }
+    ""
+}
+
+fn listing(dir: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for e in try { std.sys.Fs.list(dir)? } catch { _ => return "-" } { names.push(e.name.clone()) }
+    names.sort()
+    prebuilt.store.hex(std.hash.blake3(std.text.join(names, "\n")))
+}
+
+/// The answer to one question of a set: one letter, a space and what it is about.
+pub fn answer(h: Here, line: str) -> str needs { prebuilt.store.Disk, std.sys.Clock } {
+    let about = h.p.here(line[2..line.len()].clone().replace("\u{1}o", h.p.shared))
+    match line.byte(0) {
+        'R' | 'X' => match h.k.hash(about) { .Some(x) => prebuilt.store.hex(x), .None => "-" },
+        'A' | 'S' => match prebuilt.watch.kind(about) {
+            .None => "-", .Some(.File) => "f", .Some(.Dir) => "d", .Some(_) => "o"
+        },
+        'D' => listing(about),
+        'P' => h.p.common(which(about, h.env)),
+        // as the compiler gets it: a checkout's own folder, where it is baked in, makes a result of that checkout alone
+        'E' => if about == "OUT_DIR" { h.p.shared.clone() } else { h.env.get(about) ?? "\u{2}" },
+        'M' => prebuilt.store.hex(std.hash.blake3(std.text.join(variables(h.p, h.env, .Rest), "\n"))),
+        _ => "?",
+    }
+}
+
+/// The key of the result, once every question is answered.
+pub fn result(asked: str, lines: Vec<str>, answers: Vec<str>) -> str {
+    let b = std.bytes.Bytes.with_capacity(lines.len() * 128)
+    b.push_str(asked)
+    for i in 0..lines.len() {
+        b.push_byte(0u8)
+        b.push_str(lines[i])
+        b.push_byte(1u8)
+        b.push_str(answers[i])
+    }
+    prebuilt.store.hex(std.hash.blake3(b))
+}
+
+/// Places every process looks in for its own sake.
+fn chatter(path: str, env: std.sys.EnvMap) -> bool {
+    for s in ["/etc/ld.so.", "/usr/share/locale", "/usr/lib/locale", "/usr/lib64/gconv", "/etc/localtime", "/etc/passwd", "/etc/nsswitch.conf"] {
+        if path.starts_with(s) { return true }
+    }
+    path.contains("/glibc-hwcaps")
+}
+
+/// A set, or why the compile can't have one.
+pub enum Found { Set { lines: Vec<str>, start: i64 }, Never { why: str } }
+
+/// Turns what the watcher saw into the questions of a set. `start` is when the compiler started: a file that changed after
+/// that may have been read before or after, so the result is nobody's.
+pub fn questions(
+    c: prebuilt.call.Call, h: Here, seen: Vec<(u8, str)>, made: Vec<str>, net: bool, vars: Vec<str>, start: i64
+) -> Found needs { prebuilt.store.Disk } {
+    if net { return .Never { why: "it talked to a socket" } }
+    let lines: Vec<str> = []
+    let path = (h.env.get("PATH") ?? "").split(":")
+    let libs = (h.env.get("LD_LIBRARY_PATH") ?? "").split(":")
+    let temp = h.env.get("TMPDIR") ?? "/tmp"
+    let programs: Vec<str> = []
+    for s in seen {
+        if s.0 == 'X' {
+            let name = s.1[(s.1.rfind("/") ?? 0) + 1..s.1.len()].clone()
+            if path.contains(std.path.parent(s.1) ?? "/") && which(name, h.env) == s.1 { programs.push(name) }
+        }
+    }
+    let macros = false
+    let states = match c.states { .Some(d) => d.clone(), .None => "\u{2}" }
+    for s in seen {
+        let real = h.p.open(s.1)
+        if s.1.contains("\n") { return .Never { why: "a file with a line's end in its name" } }
+        if chatter(s.1, h.env) { continue }
+        if inside(real, states) { continue }
+        let mine = inside(real, c.out_dir)
+        if s.0 == 'W' {
+            if mine || s.1.starts_with("$temp/") || s.1.starts_with("/tmp/") { continue }
+            return .Never { why: "it wrote ${s.1}" }
+        }
+        if made.contains(real) { continue }
+        if real == c.out_dir || s.1 == temp || s.1 == "/tmp" { continue }
+        // the build folder's lists change all the time, and what counts in them is opened
+        if s.0 == 'D' && inside(real, h.p.target) { continue }
+        if s.0 == 'S' && real == h.p.target { continue }
+        if s.0 == 'A' || s.0 == 'S' {
+            let dir = std.path.parent(s.1) ?? "/"
+            let name = s.1[(s.1.rfind("/") ?? 0) + 1..s.1.len()]
+            // the search for a program is asked as a whole, below
+            if programs.contains(name) && path.contains(dir) { continue }
+            if (libs.contains(dir) || libs.contains(s.1)) && !inside(real, h.p.target) { continue }
+        }
+        if s.0 != 'A' && s.0 != 'S' {
+            let st = try { prebuilt.store.stat(real)? } catch { _ => return .Never { why: "${s.1} went away meanwhile" } }
+            if st.changed.ns >= start { return .Never { why: "${h.p.common(s.1)} changed meanwhile" } }
+        }
+        if (s.0 == 'A') != prebuilt.watch.kind(real).is_none() { return .Never { why: "${s.1} came or went meanwhile" } }
+        if real.ends_with(".so") && inside(real, h.p.target) { macros = true }
+        lines.push("${std.text.from_scalar(s.0.to_u32())} ${h.p.common(s.1)}")
+    }
+    for name in programs { lines.push("P $name") }
+    if programs.len() > 0 { for v in linker_hears() { lines.push("E $v") } }
+    for v in vars { lines.push("E $v") }
+    if macros { lines.push("M variables") }
+    lines.sort()
+    lines.dedup()
+    .Set { lines, start }
+}
+
+fn inside(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }

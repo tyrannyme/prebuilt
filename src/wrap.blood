@@ -1,0 +1,543 @@
+/// What happens when cargo calls the compiler: the result is taken from the store, or waited for, or made and kept.
+namespace prebuilt.wrap
+
+/// How a call went, for the log.
+pub struct Went {
+    how: str
+    why: str
+    /// Milliseconds the compiler took, now or when the result was made.
+    took: u64
+}
+
+struct Work {
+    c: prebuilt.call.Call
+    h: prebuilt.key.Here
+    s: prebuilt.store.Store
+    asked: str
+}
+
+/// The stored result of a key: what was made, what the compiler said, and how long it took.
+struct Result { made: Vec<prebuilt.store.Made>, said: prebuilt.store.Made, took: u64 }
+
+fn hex_ok(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+fn made_line(m: prebuilt.store.Made) -> str {
+    "${if m.text { "T" } else { "F" }} ${m.hash} ${m.len} ${m.mode.to_u64()} ${m.name}\n"
+}
+
+fn Result.write(r: Result) -> str {
+    let out = "took ${r.took}\nsaid ${made_line(r.said)}"
+    for m in r.made { out.push(made_line(m)) }
+    // the last line, so that half a file is nobody's result
+    out.push("whole\n")
+    out
+}
+
+fn read_made(line: str) -> Option<prebuilt.store.Made> {
+    let f = line.split(" ")
+    if f.len() != 5 || !hex_ok(f[1]) { return .None }
+    try {
+        Option.Some(prebuilt.store.Made {
+            name: f[4].clone(), hash: f[1].clone(), len: std.num.parse_u64(f[2])?
+            mode: std.num.parse_u64(f[3])?.to_u32(), text: f[0] == "T"
+        })
+    } catch { _ => .None }
+}
+
+fn read_result(text: str) -> Option<Result> {
+    if !text.ends_with("\nwhole\n") { return .None }
+    let made: Vec<prebuilt.store.Made> = []
+    let said: Option<prebuilt.store.Made> = .None
+    let took: u64 = 0
+    for l in text.lines() {
+        if l == "whole" { break }
+        if l.starts_with("took ") { took = std.num.parse_u64(l[5..l.len()]) ?? 0; continue }
+        if l.starts_with("said ") { said = read_made(l[5..l.len()].clone()); continue }
+        let .Some(m) = read_made(l) else { return .None }
+        made.push(m)
+    }
+    let .Some(said) = said else { return .None }
+    .Some(Result { made, said, took })
+}
+
+/// The files of `dir`, the newest first.
+fn newest(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    for e in try { std.sys.Fs.list(dir)? } catch { _ => return [] } {
+        if e.name.ends_with("~") { continue }
+        let st = try { prebuilt.store.stat("$dir/${e.name}")? } catch { _ => continue }
+        all.push((0 - st.modified.ns, e.name.clone()))
+    }
+    all.sort()
+    let out: Vec<str> = []
+    for a in all { out.push(a.1.clone()) }
+    out
+}
+
+const MOST_SETS: u64 = 16
+
+/// The name of a stored result that fits this checkout as it is.
+fn Work.lookup(w: Work) -> Option<str> needs { prebuilt.store.Disk, std.sys.Clock } {
+    let dir = "${w.s.home}/sets/${w.asked}"
+    let n: u64 = 0
+    for name in newest(dir) {
+        n = n + 1
+        if n > MOST_SETS { break }
+        let text = try { std.sys.Fs.read_text("$dir/$name")? } catch { _ => continue }
+        let lines = text.lines()
+        if lines.len() == 0 || lines[lines.len() - 1] != "whole" { continue }
+        let _ = lines.pop() ?? ""
+        let answers: Vec<str> = []
+        for l in lines { answers.push(prebuilt.key.answer(w.h, l)) }
+        let key = prebuilt.key.result(w.asked, lines, answers)
+        if prebuilt.store.exists("${w.s.home}/results/$key") {
+            prebuilt.store.touch("$dir/$name")
+            return .Some(key)
+        }
+    }
+    .None
+}
+
+/// Puts a result in its place, and says what the compiler said. None when a part of it is gone.
+fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.sys.Clock, std.sys.Stdio } {
+    let path = "${w.s.home}/results/$key"
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let .Some(r) = read_result(text) else { return .None }
+    let .Some(said) = w.s.text(r.said.hash, r.said.len) else { return .None }
+    for m in r.made {
+        let to = "${w.c.out_dir}/${m.name}"
+        if m.text {
+            let .Some(t) = w.s.text(m.hash, m.len) else { return .None }
+            try { prebuilt.store.put(to, w.h.p.here(t))? } catch { _ => return .None }
+        } else {
+            if !w.s.give(w.h.k, m, to) { return .None }
+        }
+    }
+    prebuilt.store.touch(path)
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(w.h.p.here(said)))? } catch { _ => () }
+    .Some(r.took)
+}
+
+// ---- one compile at a time for the same thing ----
+
+/// Waits until nobody else compiles what `name` says, and holds it. The lock goes with this process, however it ends.
+fn hold(s: prebuilt.store.Store, name: str) -> (i32, bool) needs { prebuilt.store.Disk } {
+    let path = "${s.home}/locks/$name"
+    let waited = false
+    while true {
+        let fd = std.os.Libc.open(path, 0x80042, 0x180u32) ?? -1
+        if fd < 0 { return (-1, waited) }
+        // LOCK_EX and LOCK_NB
+        let mine = try { let _ = std.os.Libc.flock(fd, 6)?; true } catch { _ => false }
+        if !mine { waited = true; let _ = std.os.Libc.flock(fd, 2) ?? 0 }
+        // whoever held it may have taken the file away
+        let same = try { std.sys.stat_ino(std.os.stat_bytes(std.bytes.of_str(path))?) == ino(fd) } catch { _ => false }
+        if same { return (fd, waited) }
+        let _ = prebuilt.os.Sys.close(fd)
+    }
+    (-1, waited)
+}
+
+fn ino(fd: i32) -> u64 needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(fd, mut st) ?? 0
+    std.sys.stat_ino(st)
+}
+
+fn release(s: prebuilt.store.Store, name: str, fd: i32) needs { prebuilt.store.Disk } {
+    if fd < 0 { return }
+    std.os.unlink_bytes_quiet(std.bytes.of_str("${s.home}/locks/$name"))
+    let _ = prebuilt.os.Sys.close(fd)
+}
+
+/// Two compiles that are asked the same and have the same sources in reach are the same work, as far as anyone can tell
+/// before the first has read them. A wrong guess costs a wait and no more: what counts is the key.
+fn Work.guess(w: Work) -> str needs { prebuilt.store.Disk, std.sys.Clock } {
+    let b = std.bytes.of_str(w.asked)
+    if w.c.root.is_some() {
+        let source = if w.c.source.starts_with("/") { w.c.source.clone() } else { "${w.c.cwd}/${w.c.source}" }
+        let files: Vec<str> = []
+        sources(std.path.parent(source) ?? w.c.cwd, 0, mut files)
+        files.sort()
+        for f in files {
+            b.push_str(w.h.p.common(f))
+            if w.h.k.hash(f) is .Some(h) { b.push_bytes(h) }
+        }
+    }
+    let next = false
+    for a in w.c.argv {
+        if next || a.starts_with("--extern=") {
+            let at = a.find("=") ?? a.len()
+            if at < a.len() { if w.h.k.hash(a[at + 1..a.len()].clone()) is .Some(h) { b.push_bytes(h) } }
+        }
+        next = a == "--extern"
+    }
+    prebuilt.store.hex(std.hash.blake3(b))
+}
+
+fn sources(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 12 || out.len() > 20000 { return }
+    for e in try { std.sys.Fs.list(dir)? } catch { _ => return } {
+        if e.kind == .Dir { if e.name != "target" && !e.name.starts_with(".") { sources("$dir/${e.name}", depth + 1, mut out) } }
+        else { if e.name.ends_with(".rs") { out.push("$dir/${e.name}") } }
+    }
+}
+
+// ---- the compile ----
+
+/// Reads what the compiler says as it says it, passes it on in cargo's names, and keeps it.
+fn hear(p: prebuilt.call.Places, fd: i32) -> str needs { std.os.Libc, std.sys.Stdio } {
+    let all = ""
+    let rest = std.bytes.Bytes.new()
+    let buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
+    while true {
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch { std.os.Errno { code } => if code == 4 { continue } else { 0 } }
+        if n <= 0 { break }
+        rest.push_bytes(buf[0..n.to_u64()])
+        if std.bytes.rfind_byte(rest.view_of(), '\n') is .Some(at) {
+            let text = p.told(std.text.from_utf8_lossy(rest.view_of()[0..at + 1]))
+            try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () }
+            all.push(text)
+            rest.consume(at + 1)
+        }
+    }
+    if rest.len() > 0 {
+        let text = p.told(std.text.from_utf8_lossy(rest.view_of()))
+        try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () }
+        all.push(text)
+    }
+    all
+}
+
+/// Starts the compiler under the watcher and waits for it. `via` stands before it: a queue that a project has for its big
+/// compiles.
+fn Work.compile(w: Work, report: str) -> (u8, str)
+    needs { prebuilt.store.Disk, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } fails { std.os.Errno } {
+    let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
+    let argv: Vec<str> = []
+    if w.h.env.get("PREBUILT_VIA") is .Some(via) { if !via.is_empty() { argv.push(via) } }
+    argv.push(me)
+    argv.push(":watch")
+    argv.push(report.clone())
+    argv.push(match w.c.root { .Some(r) => r.clone(), .None => "-" })
+    argv.push(if w.c.root.is_some() { w.h.p.at.clone() } else { w.c.cwd.clone() })
+    for a in w.c.argv { argv.push(a.clone()) }
+    if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
+    let env = w.h.env.clone()
+    if w.c.out.is_some() { env = env.set("OUT_DIR", w.h.p.shared) ?? w.h.env.clone() }
+    let ends = prebuilt.os.Pair { read: -1, write: -1 }
+    let _ = prebuilt.os.Sys.pipe(mut ends)?
+    let pid = prebuilt.os.Sys.fork()?
+    if pid == 0 {
+        let _ = prebuilt.os.Sys.dup2(ends.write, 2) ?? 0
+        let _ = prebuilt.os.Sys.close(ends.write)
+        let _ = prebuilt.os.Sys.close(ends.read)
+        try { std.sys.exec_replace(argv[0], argv, env)? } catch { _ => () }
+        prebuilt.os.Sys.leave(127)
+    }
+    let _ = prebuilt.os.Sys.close(ends.write)
+    let said = hear(w.h.p, ends.read)
+    let _ = prebuilt.os.Sys.close(ends.read)
+    let status = prebuilt.os.Status { value: 0 }
+    let _ = prebuilt.os.Sys.waitpid(pid, mut status, 0)?
+    (prebuilt.watch.ended(status.value), said)
+}
+
+/// The report of the watcher.
+fn read_report(path: str) -> Option<(Vec<(u8, str)>, bool, i64)> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    if !text.ends_with("\nwhole\n") { return .None }
+    let seen: Vec<(u8, str)> = []
+    let net = false
+    let start: i64 = 0
+    for l in text.lines() {
+        if l == "whole" { break }
+        if l == "N" { net = true; continue }
+        let rest = l[2..l.len()].clone()
+        if l.byte(0) == 'B' { start = std.num.parse_i64(rest) ?? 0; continue }
+        seen.push((l.byte(0), rest))
+    }
+    .Some((seen, net, start))
+}
+
+/// The files the compiler says it made, by cargo's names.
+fn artifacts(said: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in said.lines() {
+        if !l.contains("\"artifact\":\"") { continue }
+        let from = (l.find("\"artifact\":\"") ?? 0) + 12
+        let to = l.find_from("\"", from) ?? l.len()
+        out.push(l[from..to].clone())
+    }
+    out
+}
+
+/// The variables that rustc says it read, from its list of what the crate depends on.
+fn variables(deps: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in deps.lines() {
+        if !l.starts_with("# env-dep:") { continue }
+        out.push(l[10..l.find("=") ?? l.len()].clone())
+    }
+    out
+}
+
+/// What was kept: the questions with their answers and the folder of the incremental state, or why nothing was.
+enum Kept { Yes { lines: Vec<str>, answers: Vec<str>, state: str }, No { why: str } }
+
+/// Keeps what a compile made.
+fn Work.keep(w: Work, said: str, report: str, took: u64) -> Kept
+    needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let .Some((seen, net, start)) = read_report(report) else { return .No { why: "the watcher has no report" } }
+    let made: Vec<prebuilt.store.Made> = []
+    let vars: Vec<str> = []
+    let deps: Option<(str, str)> = .None
+    for path in artifacts(said) {
+        if (std.path.parent(path) ?? "") != w.c.out_dir { return .No { why: "it made $path" } }
+        if path.ends_with(".d") {
+            let text = std.sys.Fs.read_text(path) ?? ""
+            vars = variables(text)
+            let ours = w.h.p.told(text)
+            if ours != text { prebuilt.store.put(path, ours)? }
+            deps = .Some((path.clone(), w.h.p.common(ours)))
+        }
+    }
+    let q = prebuilt.key.questions(w.c, w.h, seen, artifacts(said), net, vars, start)
+    let lines = match move q { .Set { lines, .. } => lines, .Never { why } => return .No { why } }
+    let answers: Vec<str> = []
+    for l in lines { answers.push(prebuilt.key.answer(w.h, l)) }
+    for i in 0..lines.len() { if answers[i] == "-" && (lines[i].byte(0) == 'R' || lines[i].byte(0) == 'X') { return .No { why: "${lines[i]} can't be read" } } }
+    for path in artifacts(said) {
+        let name = path[w.c.out_dir.len() + 1..path.len()].clone()
+        if path.ends_with(".d") { continue }
+        let st = prebuilt.store.stat(path)?
+        if st.kind != .File { return .No { why: "$path is no file" } }
+        let hash = w.s.keep(w.h.k, path)?
+        made.push(prebuilt.store.Made { name, hash, len: st.len, mode: (st.mode & 0x1ff).to_u32(), text: false })
+    }
+    if deps is .Some((path, text)) {
+        made.push(prebuilt.store.Made {
+            name: path[w.c.out_dir.len() + 1..path.len()].clone(), hash: w.s.keep_text(w.h.k, text)?, len: text.len(), mode: 0x1a4, text: true
+        })
+    }
+    let words = w.h.p.common(said)
+    let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took }
+    let key = prebuilt.key.result(w.asked, lines, answers)
+    // the result first: a set without one is only a question
+    prebuilt.store.put("${w.s.home}/results/$key", r.write())?
+    let set = "${std.text.join(lines, "\n")}\nwhole\n"
+    std.sys.Fs.make_dir_all("${w.s.home}/sets/${w.asked}")?
+    prebuilt.store.put("${w.s.home}/sets/${w.asked}/${prebuilt.store.hex(std.hash.blake3(set))}", set)?
+    .Yes { lines, answers, state: state_of(w.c, w.h.p, seen) }
+}
+
+// ---- incremental state ----
+
+/// The name of the crate's own folder in the incremental state: the one that rustc wrote in.
+fn state_of(c: prebuilt.call.Call, p: prebuilt.call.Places, seen: Vec<(u8, str)>) -> str {
+    let .Some(dir) = c.states else { return "" }
+    for s in seen {
+        let real = p.open(s.1)
+        if s.0 == 'W' && real.starts_with("$dir/") {
+            let rest = real[dir.len() + 1..real.len()]
+            if rest.starts_with("${c.crate_name}-") { return rest[0..rest.find("/") ?? rest.len()].clone() }
+        }
+    }
+    ""
+}
+
+/// The last finished session in a state's folder.
+fn session(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for n in newest(dir) { if n.starts_with("s-") && !n.ends_with("-working") && !n.ends_with(".lock") { return .Some(n.clone()) } }
+    .None
+}
+
+fn clone_all(from: str, to: str) needs { prebuilt.store.Disk } fails { std.os.Errno, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for e in std.sys.Fs.list(from)? { prebuilt.store.clone_file("$from/${e.name}", "$to/${e.name}", 0x1a4u32)? }
+}
+
+const MOST_STATES: u64 = 3
+
+/// Keeps the state that a compile left behind, for a checkout that has none.
+fn Work.keep_state(w: Work, sub: str, lines: Vec<str>, answers: Vec<str>)
+    needs { prebuilt.store.Disk } fails { std.os.Errno, std.sys.IoError } {
+    let .Some(states) = w.c.states else { return }
+    let .Some(last) = session("$states/$sub") else { return }
+    let all = "${w.s.disk}/states/${w.asked}"
+    let t = prebuilt.store.temp("$all/new")
+    errdefer remove(t)
+    clone_all("$states/$sub/$last", "$t/$last")?
+    let from = "$sub\n$last\n"
+    for i in 0..lines.len() { from.push("${answers[i]} ${lines[i]}\n") }
+    prebuilt.store.put("$t/from", from)?
+    std.sys.Fs.rename(t, "$all/${std.perf.now_ns()}")?
+    let n: u64 = 0
+    for old in newest(all) {
+        n = n + 1
+        if n > MOST_STATES { remove("$all/$old") }
+    }
+}
+
+pub fn remove(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove_tree(path)? } catch { _ => () } }
+
+/// Gives a checkout that has no state for this crate the one that was made from the most alike sources. Rustc then
+/// compiles what differs. It checks every part of a state against the sources itself, so any state is a right one.
+fn Work.lend_state(w: Work) -> bool needs { prebuilt.store.Disk, std.sys.Clock } {
+    let .Some(states) = w.c.states else { return false }
+    let all = "${w.s.disk}/states/${w.asked}"
+    let best: u64 = 0
+    let pick: Option<(str, str, str)> = .None
+    for n in newest(all) {
+        let from = try { std.sys.Fs.read_text("$all/$n/from")? } catch { _ => continue }
+        let rows = from.lines()
+        if rows.len() < 2 { continue }
+        if prebuilt.store.exists("$states/${rows[0]}") { return false }
+        let alike: u64 = 1
+        for r in rows[2..rows.len()] {
+            let at = r.find(" ") ?? 0
+            if r[at + 1..r.len()].starts_with("R \u{1}") && prebuilt.key.answer(w.h, r[at + 1..r.len()].clone()) == r[0..at] { alike = alike + 1 }
+        }
+        if alike > best { best = alike; pick = .Some((n.clone(), rows[0].clone(), rows[1].clone())) }
+    }
+    let .Some((n, sub, last)) = pick else { return false }
+    let t = prebuilt.store.temp("$states/prebuilt")
+    try {
+        clone_all("$all/$n/$last", "$t/$last")?
+        // rustc wants the lock of a session beside it: its name without the last part
+        std.sys.write_text("$t/${last[0..last.rfind("-") ?? last.len()]}.lock", "")?
+        std.sys.Fs.rename(t, "$states/$sub")?
+        prebuilt.store.touch("$all/$n")
+        true
+    } catch { _ => { remove(t); false } }
+}
+
+// ---- the whole call ----
+
+/// Runs the compiler as if this program weren't there.
+fn plain(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
+    let all: Vec<str> = []
+    if env.get("PREBUILT_VIA") is .Some(via) { if !via.is_empty() { all.push(via) } }
+    for a in argv { all.push(a.clone()) }
+    try { std.sys.exec_replace(all[0], all, env)? } catch {
+        std.os.Errno { code } => std.sys.Stdio.eprintln("prebuilt: can't start ${all[0]} (errno $code)")
+    }
+    127
+}
+
+/// What a build script made, at the place that is the same for every checkout with the same content.
+fn share_out(s: prebuilt.store.Store, k: prebuilt.store.Known, out: str) -> str
+    needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let files: Vec<(str, u32)> = []
+    for e in std.fs_ops.walk_dir(out)? {
+        let rel = if e.path.starts_with("$out/") { e.path[out.len() + 1..e.path.len()].clone() } else { e.path.clone() }
+        if e.is_dir { b.push_str("D $rel\n"); continue }
+        let st = prebuilt.store.stat("$out/$rel")?
+        let .Some(h) = k.hash("$out/$rel") else { fail std.os.Errno { code: 5 } }
+        let mode = (st.mode & 0x1ff).to_u32()
+        b.push_str("F $rel ${prebuilt.store.hex(h)} ${mode.to_u64()}\n")
+        files.push((rel, mode))
+    }
+    let to = "${s.home}/out/${prebuilt.store.hex(std.hash.blake3(b))[0..32]}"
+    if prebuilt.store.exists(to) { prebuilt.store.touch(to); return to }
+    let t = prebuilt.store.temp(to)
+    std.sys.Fs.make_dir_all(t)?
+    errdefer remove(t)
+    for e in std.fs_ops.walk_dir(out)? { if e.is_dir && e.path.starts_with("$out/") { std.sys.Fs.make_dir_all("$t/${e.path[out.len() + 1..e.path.len()]}")? } }
+    for f in files { prebuilt.store.clone_file("$out/${f.0}", "$t/${f.0}", f.1)? }
+    try { std.sys.Fs.rename(t, to)? } catch { std.sys.IoError { path, kind } => {
+        // another call was first with the same content
+        remove(t)
+        if !prebuilt.store.exists(to) { fail std.sys.IoError { path, kind } }
+    } }
+    to
+}
+
+pub bundle All = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, prebuilt.os.Sys }
+
+/// Where the notes and the store are.
+pub fn home(env: std.sys.EnvMap) -> str {
+    env.get("PREBUILT_HOME") ?? "${env.get("XDG_CACHE_HOME") ?? "${env.get("HOME") ?? "/tmp"}/.cache"}/prebuilt"
+}
+
+pub fn run(argv: Vec<str>) -> u8 needs { All } {
+    let begun = std.perf.now_ns()
+    let env = std.sys.Env.snapshot()
+    if (env.get("PREBUILT") ?? "") == "off" { return plain(argv, env) }
+    let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let c = try { prebuilt.call.read(argv, cwd, env)? } catch {
+        prebuilt.call.Not.Asks => return plain(argv, env),
+        prebuilt.call.Not.Shape { why } => { prebuilt.log.write(home(env), cwd, "?", "plain", why, 0, 0); return plain(argv, env) },
+    }
+    let w = try { ready(c, env)? } catch { _ => {
+        prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", 0, 0)
+        return plain(argv, env)
+    } }
+    let (code, went) = w.go()
+    let what = if w.c.tests { "${w.c.crate_name} (test)" } else { w.c.crate_name.clone() }
+    prebuilt.log.write(w.s.home, cwd, what, went.how, went.why, (std.perf.now_ns() - begun) / 1000000, went.took)
+    if code == REFUSED { return plain(argv, env) }
+    prebuilt.tidy.now_and_then(w.s)
+    code
+}
+
+/// How the watcher says that it couldn't watch. No compiler ends so.
+pub const REFUSED: u8 = 213
+
+/// All that is asked before the first question.
+fn ready(c: prebuilt.call.Call, env: std.sys.EnvMap) -> Work
+    needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    let s = prebuilt.store.open(home(env), c.target)?
+    let k = prebuilt.store.Known.open(s)
+    let out = c.out.clone() ?? ""
+    let shared = if out.is_empty() || !prebuilt.store.exists(out) { "" } else { share_out(s, k, out)? }
+    let p = prebuilt.call.Places { root: c.root.clone(), target: c.target.clone(), at: "${s.home}/ws", out, shared }
+    let asked = prebuilt.key.asked(c, p, env)
+    Work { c: c.clone(), h: prebuilt.key.Here { k, p, env: env.clone() }, s, asked }
+}
+
+/// Takes the result, waits for it or makes it.
+fn Work.go(w: Work) -> (u8, Went) needs { All } {
+    if w.lookup() is .Some(key) { if w.give(key) is .Some(took) { return (0, Went { how: "hit", why: "", took }) } }
+    let guess = w.guess()
+    let (lock, waited) = hold(w.s, guess)
+    defer release(w.s, guess, lock)
+    // whoever compiled it meanwhile has kept it
+    if w.lookup() is .Some(key) { if w.give(key) is .Some(took) { return (0, Went { how: if waited { "wait" } else { "hit" }, why: "", took }) } }
+    let lent = w.lend_state()
+    let report = prebuilt.store.temp("${w.s.home}/locks/report")
+    defer std.os.unlink_bytes_quiet(std.bytes.of_str(report))
+    let from = std.perf.now_ns()
+    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { code } => return (REFUSED, Went { how: "plain", why: "errno $code", took: 0 }) }
+    let took = (std.perf.now_ns() - from) / 1000000
+    let how = if lent { "lent" } else { "made" }
+    if code == REFUSED { return (code, Went { how: "plain", why: "this system lets nobody watch or mount", took: 0 }) }
+    if code != 0 { return (code, Went { how: "failed", why: "", took }) }
+    try {
+        match w.keep(said, report, took)? {
+            .No { why } => (code, Went { how, why, took }),
+            .Yes { lines, answers, state } => {
+                if took >= 1000 && !state.is_empty() { w.keep_state(state, lines, answers)? }
+                (code, Went { how, why: "", took })
+            }
+        }
+    } catch { _ => (code, Went { how, why: "it couldn't be kept", took }) }
+}
+
+/// `prebuilt :watch REPORT ROOT CWD COMPILER...`: the compiler's side of a compile.
+pub fn watch(args: Vec<str>) -> u8 needs { All } {
+    let report = args[1].clone()
+    let root: Option<str> = if args[2] == "-" { .None } else { .Some(args[2].clone()) }
+    let argv = args.slice(4, args.len())
+    let start = std.sys.Clock.wall().ns
+    let (code, seen) = try {
+        prebuilt.watch.run(argv, std.sys.Env.snapshot(), prebuilt.watch.Where { root, at: args[3].clone(), cwd: args[3].clone() })?
+    } catch { _ => return REFUSED }
+    let out = "B $start\n"
+    seen.paths.for_each { path, did => out.push("${did.letter()} $path\n") }
+    if seen.net { out.push("N\n") }
+    out.push("whole\n")
+    try { prebuilt.store.put(report, out)? } catch { _ => () }
+    code
+}

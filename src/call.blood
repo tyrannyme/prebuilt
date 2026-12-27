@@ -1,0 +1,183 @@
+/// One call of the compiler, as cargo asks for it, and how its paths read in every checkout.
+namespace prebuilt.call
+
+pub struct Call {
+    /// The compiler and what follows, as given.
+    argv: Vec<str>
+    crate_name: str
+    /// Where the root source file is.
+    source: str
+    out_dir: str
+    /// The folder of the incremental state, when there is one.
+    states: Option<str>
+    /// Where cargo runs the compiler.
+    cwd: str
+    /// The checkout, when the crate is part of one. An outside crate is at the same path for everyone.
+    root: Option<str>
+    /// The build folder.
+    target: str
+    /// What the build script made, as cargo names it.
+    out: Option<str>
+    /// It makes a program or a library that a linker writes.
+    links: bool
+    tests: bool
+}
+
+/// Where a call can't be kept, why not.
+@derive(Show)
+pub enum Not { Asks, Shape { why: str } }
+
+fn value(argv: Vec<str>, name: str) -> Option<str> {
+    for i in 0..argv.len() {
+        if argv[i] == name && i + 1 < argv.len() { return .Some(argv[i + 1].clone()) }
+        if argv[i].starts_with("$name=") { return .Some(argv[i][name.len() + 1..argv[i].len()].clone()) }
+    }
+    .None
+}
+
+/// The folder above the build's files with cargo's tag in it.
+fn tagged(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    while at != "/" {
+        if prebuilt.store.exists("$at/CACHEDIR.TAG") { return at }
+        at = std.path.parent(at) ?? "/"
+    }
+    dir.clone()
+}
+
+/// Reads a call.
+pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.sys.Fs } fails { Not } {
+    let .Some(crate_name) = value(argv, "--crate-name") else { fail Not.Asks }
+    let .Some(out_dir) = value(argv, "--out-dir") else { fail Not.Asks }
+    if crate_name == "___" || !argv.contains("--error-format=json") { fail Not.Asks }
+    let json = value(argv, "--json") ?? ""
+    if !json.contains("artifacts") { fail Not.Shape { why: "it doesn't name what it makes" } }
+    let source = ""
+    let kinds = ""
+    let states: Option<str> = .None
+    for i in 1..argv.len() {
+        let a = argv[i]
+        if a == "-" || a.starts_with("@") || a == "-o" { fail Not.Shape { why: "an argument of a kind cargo doesn't use" } }
+        if a.starts_with("--print") { fail Not.Asks }
+        if a.ends_with(".rs") && !a.starts_with("-") && source.is_empty() { source = a.clone() }
+        if a.starts_with("incremental=") { states = .Some(a[12..a.len()].clone()) }
+        if a.starts_with("-Cincremental=") { states = .Some(a[14..a.len()].clone()) }
+        if argv[i - 1] == "--crate-type" { kinds.push("${a} ") }
+        for bad in ["save-temps", "profile-generate", "profile-use", "self-profile", "instrument-coverage"] {
+            if a.contains(bad) { fail Not.Shape { why: "$bad" } }
+        }
+    }
+    if source.is_empty() { fail Not.Asks }
+    let tests = argv.contains("--test")
+    let links = tests || kinds.contains("bin") || kinds.contains("proc-macro") || kinds.contains("dylib") || kinds.contains("staticlib")
+    let homes = env.get("CARGO_HOME") ?? "${env.get("HOME") ?? "/"}/.cargo"
+    let outside = cwd.starts_with("$homes/registry/") || cwd.starts_with("$homes/git/")
+    let target = tagged(out_dir)
+    for p in [cwd.clone(), target.clone()] {
+        for b in std.bytes.of_str(p) { if b <= ' ' || b == '\\' || b == '"' || b >= 127u8 { fail Not.Shape { why: "a folder with a space or a sign in its name" } } }
+    }
+    Call {
+        argv: argv.clone(), crate_name, source, out_dir, states, cwd: cwd.clone()
+        root: if outside { .None } else { .Some(cwd.clone()) }
+        target, out: env.get("OUT_DIR"), links, tests
+    }
+}
+
+/// The places whose names differ from one checkout to the next.
+pub struct Places {
+    root: Option<str>
+    target: str
+    /// Where the checkout is while the compiler runs.
+    at: str
+    /// The build script's folder, and the place that all checkouts share for the same content.
+    out: str
+    shared: str
+}
+
+/// Replaces the folder `from` by `to`, wherever it stands in `s`: only whole names, so that `/a/b` is not in `/a/bc`.
+pub fn swap(s: str, from: str, to: str) -> str {
+    if from.is_empty() || !s.contains(from) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 64)
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < b.len() {
+        let next = std.bytes.find(b, at, b.len(), std.bytes.of_str(from))
+        out.push_bytes(b[at..next])
+        if next >= b.len() { break }
+        let end = next + from.len()
+        let whole = end >= b.len() || !named(b[end])
+        out.push_str(if whole { to } else { from })
+        at = end
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn named(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.'
+}
+
+/// A text as it reads in every checkout.
+pub fn Places.common(p: Places, s: str) -> str {
+    let t = swap(s, p.shared, "\u{1}o")
+    t = swap(t, p.out, "\u{1}o")
+    // the target may be in the checkout, under its real name or the one it has for the compiler
+    if p.root is .Some(root) { t = swap(t, p.at, root) }
+    t = swap(t, p.target, "\u{1}t")
+    if p.root is .Some(root) { t = swap(t, root, "\u{1}w") }
+    t
+}
+
+/// The same text as it reads here.
+pub fn Places.here(p: Places, s: str) -> str {
+    if !s.contains("\u{1}") { return s.clone() }
+    let t = s.replace("\u{1}o", p.out)
+    t = t.replace("\u{1}t", p.target)
+    if p.root is .Some(root) { t = t.replace("\u{1}w", root) }
+    t
+}
+
+/// A path of the compiler's as anyone can open it: what a build script made stays where all share it.
+pub fn Places.open(p: Places, s: str) -> str {
+    if p.root is .Some(root) { swap(s, p.at, root) } else { s.clone() }
+}
+
+/// What the compiler writes, with the names that cargo knows.
+pub fn Places.told(p: Places, s: str) -> str {
+    let t = swap(s, p.shared, p.out)
+    if p.root is .Some(root) { t = swap(t, p.at, root) }
+    t
+}
+
+// ---- the environment ----
+
+fn any(name: str, starts: [str]) -> bool {
+    for s in starts { if name.starts_with(s) { return true } }
+    false
+}
+
+/// Variables of a shell, a desktop or an agent, which no compile depends on. The rest counts wherever a procedural macro
+/// could read it, for that is the one reader nobody is told about.
+pub fn idle(name: str) -> bool {
+    let names = [
+        "PATH", "PWD", "OLDPWD", "SHLVL", "_", "HOME", "USER", "LOGNAME", "HOSTNAME", "SHELL", "TERM", "COLORTERM", "LANG"
+        "LANGUAGE", "TMPDIR", "TEMP", "TMP", "DISPLAY", "EDITOR", "VISUAL", "PAGER", "MAIL", "LESS", "LESSOPEN", "LS_COLORS"
+        "MAKEFLAGS", "MFLAGS", "NUM_JOBS", "COLUMNS", "LINES", "DEBUGINFOD_URLS", "LD_LIBRARY_PATH", "CARGO", "RUSTC"
+        "CARGO_MAKEFLAGS", "CARGO_HOME", "CARGO_TARGET_DIR", "CARGO_INCREMENTAL", "CARGO_LOG", "CARGO_MANIFEST_DIR"
+        "CARGO_MANIFEST_PATH", "CARGO_TARGET_TMPDIR", "OUT_DIR", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUST_BACKTRACE"
+        "NoDefaultCurrentDirectoryInExePath", "AI_AGENT", "APPDIR", "APPIMAGE", "ARGV0", "OWD", "WINDOWID", "INVOCATION_ID"
+        "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "DESKTOP_SESSION"
+    ]
+    for n in names { if n == name { return true } }
+    any(name, [
+        "PREBUILT_", "XDG_", "LC_", "SSH_", "DBUS_", "WAYLAND_", "KDE_", "GNOME_", "GTK_", "QT_", "GIT_CONFIG", "GIT_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "GIT_TERMINAL", "CLAUDE", "T3_", "T3CODE"
+        "CODEX", "ANTHROPIC", "OPENAI", "OTEL_", "npm_", "NODE_", "BUN_", "ELECTRON_", "VSCODE_", "TERM_", "KITTY_", "TMUX"
+        "ALACRITTY_", "KONSOLE_", "ZELLIJ", "RUST_TEST_", "CARGO_TERM_", "CARGO_NET_", "CARGO_HTTP_", "CARGO_REGISTR", "CARGO_BUILD_"
+        "CARGO_PROFILE_", "CARGO_ALIAS_", "CARGO_CACHE_", "CARGO_RESOLVER_", "CARGO_INSTALL_", "RUSTUP_", "NVM_", "SDKMAN_", "PNPM_"
+        "BASH_FUNC_", "BASH_ENV", "ZSH", "HIST", "XAUTH", "XKB_", "XCURSOR_", "XMODIFIERS", "IM_", "SESSION_MANAGER", "MOZ_"
+    ])
+}
+
+/// Is a variable rustc's or cargo's own, and so part of every compile's key?
+pub fn counts(name: str) -> bool {
+    !idle(name) && (name.starts_with("CARGO_") || name.starts_with("RUSTC_") || name == "SOURCE_DATE_EPOCH" || name == "CLIPPY_CONF_DIR")
+}

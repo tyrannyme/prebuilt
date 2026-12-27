@@ -1,0 +1,12 @@
+Package {
+    name: "prebuilt"
+    version: "0.1.0"
+    toolchain: "0.0.25"
+    entry: "prebuilt.main"
+    ffi: Ffi {
+        symbols: [
+            "fork", "ptrace", "waitpid", "prctl", "unshare", "mount", "umount2", "getuid", "getgid", "getppid"
+            "memcpy", "ioctl", "pipe", "dup2", "chdir", "_exit", "close", "kill", "fchmod", "pwrite", "access", "utimensat"
+        ]
+    }
+}
