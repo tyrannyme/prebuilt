@@ -139,6 +139,9 @@ pub fn questions(
     c: prebuilt.call.Call, h: Here, seen: Vec<(u8, str)>, made: Vec<str>, net: bool, vars: Vec<str>
 ) -> Found needs { prebuilt.store.Disk } {
     if net { return .Never { why: "it talked to a socket" } }
+    // a watcher that missed this would miss anything: another kind of processor, or a kernel that does things its own way
+    let source = if c.source.starts_with("/") { c.source.clone() } else { "${c.cwd}/${c.source}" }
+    if !seen.any(|s| s.0 == 'R' && h.p.open(s.1) == source) { return .Never { why: "the watcher didn't see the source being read" } }
     let lines: Vec<str> = []
     let path = (h.env.get("PATH") ?? "").split(":")
     let libs = (h.env.get("LD_LIBRARY_PATH") ?? "").split(":")

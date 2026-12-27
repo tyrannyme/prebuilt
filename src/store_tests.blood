@@ -1,0 +1,42 @@
+/// The store by itself: that it stays within its size, and that paths are only ever replaced as whole names.
+namespace prebuilt.store_tests
+
+/// Keeps a file of `n` bytes and a result that names it, last used `age` seconds ago.
+fn fill(s: prebuilt.store.Store, name: str, n: u64, age: i64) -> str
+    needs { prebuilt.wrap.All } fails { std.sys.IoError, std.os.Errno } {
+    let from = "${s.home}/$name"
+    prebuilt.store.put(from, "$name${std.text.repeat("x", n - name.len())}")?
+    let hash = s.keep(prebuilt.store.Known { fd: -1 }, from)?
+    std.sys.Fs.remove(from)?
+    prebuilt.store.put("${s.home}/results/$name", "F $hash $n 420 $name\n")?
+    let at = std.sys.Clock.wall().ns - age * 1000000000
+    std.sys.Fs.set_times("${s.home}/results/$name", .At(std.time.Timestamp { ns: at }), .At(std.time.Timestamp { ns: at }))?
+    hash
+}
+
+test "a full store drops what was used longest ago, and keeps what a newer result shares with it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home")?
+        let s = prebuilt.store.open("${t.path()}/home", t.path())?
+        let old = fill(s, "old", 100000, 9000)?
+        let shared = fill(s, "shared", 100000, 8000)?
+        let new = fill(s, "new", 100000, 10)?
+        prebuilt.store.put("${s.home}/results/newest", "F $shared 100000 420 shared\n")?
+        assert prebuilt.tidy.tidy(s, 1000000)? == 0
+        assert prebuilt.store.exists("${s.home}/results/old")
+        let _ = prebuilt.tidy.tidy(s, 250000)?
+        assert !prebuilt.store.exists("${s.home}/results/old")
+        assert prebuilt.store.exists("${s.home}/results/new")
+        assert s.find(new, 100000).is_some()
+        assert s.find(shared, 100000).is_some()
+        // a file no result names is left alone while it is young: its result may be on its way
+        assert s.find(old, 100000).is_some()
+    }
+}
+
+test "a folder's name is replaced only where it is the whole name" {
+    assert prebuilt.call.swap("/a/b /a/bc /a/b/c:/a/b", "/a/b", "W") == "W /a/bc W/c:W"
+    assert prebuilt.call.swap("/a/b.old/x", "/a/b", "W") == "/a/b.old/x"
+}

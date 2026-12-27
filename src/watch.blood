@@ -50,7 +50,9 @@ pub fn traps() -> Vec<Trap> {
         Trap { nr: 265, call: .Make, path: 3, at: true }
         Trap { nr: 59, call: .Start, path: 0, at: false }
         Trap { nr: 322, call: .Start, path: 1, at: true }
-        Trap { nr: 42, call: .Net, path: 0, at: false }
+        // a socket, and a ring of calls that go past the filter
+        Trap { nr: 41, call: .Net, path: 0, at: false }
+        Trap { nr: 425, call: .Net, path: 0, at: false }
     ]
 }
 
