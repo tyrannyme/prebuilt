@@ -94,6 +94,9 @@ use proc_macro::TokenStream;
 #[proc_macro] pub fn place(_: TokenStream) -> TokenStream {
     format!("{:?}", std::env::var("CARGO_MANIFEST_DIR").unwrap()).parse().unwrap()
 }
+#[proc_macro] pub fn clock(_: TokenStream) -> TokenStream {
+    format!("{:?}", std::time::UNIX_EPOCH.elapsed().unwrap()).replace(|c: char| !c.is_ascii_digit(), "").parse().unwrap()
+}
 #[proc_macro] pub fn hear(_: TokenStream) -> TokenStream {
     let _ = std::net::TcpStream::connect("127.0.0.1:9");
     "1".parse().unwrap()
@@ -127,6 +130,7 @@ test "the same sources in another folder are not compiled twice" {
         // an edit, and back again
         w.write("deep/er/two/lib/src/lib.rs", say("43"))?
         assert w.run("deep/er/two")? == "43"
+        assert !w.took("deep/er/two", "lib")
         w.write("deep/er/two/lib/src/lib.rs", say("41 + 1"))?
         assert w.run("deep/er/two")? == "42"
         assert w.took("deep/er/two", "lib")
@@ -383,6 +387,24 @@ test "a source that changes under the compiler is nobody's result" {
         assert w.how("one", "lib").contains("lib/secret.txt changed meanwhile")
         w.write("two/lib/secret.txt", "after")?
         assert w.run("two")? == "after"
+    }
+}
+
+test "what is compiled again to prove it comes out as it was kept, unless a macro makes something else each time" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] { w.tree(n, say("mac::read!()"), READS)?; w.write("$n/lib/secret.txt", "same")? }
+        for n in ["three", "four"] { w.tree(n, say("mac::clock!()"), READS)? }
+        let _ = w.run("one")?
+        assert w.how("one", "app") == "made"
+        assert w.run_with("two", "PREBUILT=prove", "")? == "same"
+        for c in ["mac", "lib", "app"] { assert "$c ${w.how("two", c)}" == "$c proved" }
+        let _ = w.run("three")?
+        assert w.how("three", "lib") == "made"
+        let _ = w.run_with("four", "PREBUILT=prove", "")?
+        assert w.how("four", "lib").starts_with("wrong: liblib-")
     }
 }
 

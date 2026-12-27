@@ -185,7 +185,7 @@ pub fn Store.keep(s: Store, k: Known, path: str) -> str
 }
 
 /// Where a file of the store is, brought here from another disk when it is only there.
-fn Store.find(s: Store, hash: str, len: u64) -> Option<str> needs { Disk } {
+pub fn Store.find(s: Store, hash: str, len: u64) -> Option<str> needs { Disk } {
     let here = s.path(hash)
     if size(here) is .Some(n) && n == len { return .Some(here) }
     for o in s.others {

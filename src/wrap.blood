@@ -90,8 +90,8 @@ fn Work.lookup(w: Work) -> Option<str> needs { prebuilt.store.Disk, std.sys.Cloc
     .None
 }
 
-/// Puts a result in its place, and says what the compiler said. None when a part of it is gone.
-fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.sys.Clock, std.sys.Stdio } {
+/// Puts a result in its place, and says what the compiler said if `aloud`. None when a part of it is gone.
+fn Work.give(w: Work, key: str, aloud: bool) -> Option<u64> needs { prebuilt.store.Disk, std.sys.Clock, std.sys.Stdio } {
     let path = "${w.s.home}/results/$key"
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
     let .Some(r) = read_result(text) else { return .None }
@@ -106,7 +106,7 @@ fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.
         }
     }
     prebuilt.store.touch(path)
-    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(w.h.p.here(said)))? } catch { _ => () }
+    if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(w.h.p.here(said)))? } catch { _ => () } }
     .Some(r.took)
 }
 
@@ -539,7 +539,7 @@ fn share_out(s: prebuilt.store.Store, k: prebuilt.store.Known, out: str) -> str
 fn own_text(path: str, dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     let map = try { std.os.mmap_ro(path)? } catch { _ => return .None }
     defer { std.ReadMap.close(move map) ?? () }
-    if !within(map.view_of(), dir) { return .None }
+    if !within(map.view_of(), dir, "") { return .None }
     try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
 }
 
@@ -593,21 +593,22 @@ fn Work.log(w: Work, how: str, why: str, news: str, spent: u64, took: u64) needs
     prebuilt.log.write(w.s.home, w.c.cwd, what, how, why, news, spent, took)
 }
 
-/// Takes the stored result, when there is one.
-fn Work.take(w: Work, begun: u64, waited: bool) -> bool needs { All } {
-    let .Some(key) = w.lookup() else { return false }
-    let .Some(took) = w.give(key) else { return false }
+/// Takes the stored result, when there is one, or compiles it again to prove it. Says how the call ends.
+fn Work.take(w: Work, begun: u64, waited: bool) -> Option<u8> needs { All } {
+    let .Some(key) = w.lookup() else { return .None }
+    if (w.h.env.get("PREBUILT") ?? "") == "prove" { return .Some(w.prove(key, begun)) }
+    let .Some(took) = w.give(key, true) else { return .None }
     w.log(if waited { "wait" } else { "hit" }, "", "", since(begun), took)
-    true
+    .Some(0)
 }
 
 /// Takes the result, waits for it or makes it.
 fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
-    if w.take(begun, false) { return 0 }
+    if w.take(begun, false) is .Some(code) { return code }
     let guess = w.guess()
     let (lock, waited) = hold(w.s, guess)
     // whoever compiled it meanwhile has kept it
-    if w.take(begun, waited) { release(w.s, guess, lock); return 0 }
+    if w.take(begun, waited) is .Some(code) { release(w.s, guess, lock); return code }
     let how = if w.lend_state() { "lent" } else { "made" }
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
@@ -634,6 +635,65 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
         prebuilt.os.Sys.leave(0)
     }
     code
+}
+
+/// Where incremental state is kept rustc names the objects in a library by chance: seven letters and digits before this.
+const OBJECT: str = ".rcgu.o"
+
+/// Are these two libraries the same but for the names of their objects?
+fn alike(one: str, other: str) -> bool needs { std.os.Libc } {
+    if !one.ends_with(".rlib") { return false }
+    let a = try { std.os.mmap_ro(one)? } catch { _ => return false }
+    defer { std.ReadMap.close(move a) ?? () }
+    let b = try { std.os.mmap_ro(other)? } catch { _ => return false }
+    defer { std.ReadMap.close(move b) ?? () }
+    but_names(a.view_of(), b.view_of())
+}
+
+pub fn but_names(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let at: u64 = 0
+    while at < a.len() {
+        let name = std.bytes.find(a, at, a.len(), std.bytes.of_str(OBJECT))
+        let to = if name < a.len() && name >= at + 7 { name - 7 } else { name }
+        if a[at..to] != b[at..to] { return false }
+        if name >= a.len() { break }
+        if a[name..name + 7] != b[name..name + 7] { return false }
+        at = name + 7
+    }
+    true
+}
+
+/// Compiles what the store has all the same, and says whether it came out as it was kept.
+fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
+    let kept = read_result(std.sys.Fs.read_text("${w.s.home}/results/$key") ?? "")
+    let report = prebuilt.store.temp("${w.s.home}/locks/report")
+    let from = std.perf.now_ns()
+    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let took = since(from)
+    std.os.unlink_bytes_quiet(std.bytes.of_str(report))
+    if code == REFUSED { return code }
+    let other = if code != 0 { "it fails to compile" } else { try { w.differs(kept, w.end(said)?) } catch { _ => "what it made isn't where it said" } }
+    // so that what is built on it is asked for by the same names
+    if other.is_empty() { let _ = w.give(key, false) }
+    w.log(if other.is_empty() { "proved" } else { "wrong" }, other, "", since(begun), took)
+    code
+}
+
+/// What of a compile isn't as the result says.
+fn Work.differs(w: Work, kept: Option<Result>, end: End) -> str needs { prebuilt.store.Disk, std.sys.Clock } {
+    let .Some(r) = kept else { return "the result can't be read" }
+    let now: Map<str, str> = Map.new<str, str>()
+    for f in end.files { now.insert(std.path.file_name(f.0) ?? "", prebuilt.store.hex(prebuilt.store.read_hash(f.0) ?? std.hash.blake3(""))) }
+    if !end.deps_path.is_empty() { now.insert(std.path.file_name(end.deps_path) ?? "", prebuilt.store.hex(std.hash.blake3(w.h.p.common(end.deps)))) }
+    let out: Vec<str> = []
+    for m in r.made {
+        if now.lookup(m.name) == .Some(m.hash.clone()) || !m.text && alike("${w.c.out_dir}/${m.name}", w.s.find(m.hash, m.len) ?? "") { continue }
+        out.push(m.name.clone())
+    }
+    if r.made.len() != now.len() { out.push("${now.len()} files for ${r.made.len()}") }
+    if prebuilt.store.hex(std.hash.blake3(w.h.p.common(end.said))) != r.said.hash { out.push("what the compiler says") }
+    std.text.join(out, ", ")
 }
 
 /// Keeps the result, and the incremental state of a compile that was worth one. Says why not, and what

@@ -176,7 +176,7 @@ pub fn idle(name: str) -> bool {
     ]
     for n in names { if n == name { return true } }
     any(name, [
-        "PREBUILT_", "XDG_", "LC_", "SSH_", "DBUS_", "WAYLAND_", "KDE_", "GNOME_", "GTK_", "QT_", "GIT_CONFIG", "GIT_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "GIT_TERMINAL", "CLAUDE", "T3_", "T3CODE"
+        "PREBUILT", "XDG_", "LC_", "SSH_", "DBUS_", "WAYLAND_", "KDE_", "GNOME_", "GTK_", "QT_", "GIT_CONFIG", "GIT_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "GIT_TERMINAL", "CLAUDE", "T3_", "T3CODE"
         "CODEX", "ANTHROPIC", "OPENAI", "OTEL_", "npm_", "NODE_", "BUN_", "ELECTRON_", "VSCODE_", "TERM_", "KITTY_", "TMUX"
         "ALACRITTY_", "KONSOLE_", "ZELLIJ", "RUST_TEST_", "CARGO_TERM_", "CARGO_NET_", "CARGO_HTTP_", "CARGO_REGISTR", "CARGO_BUILD_"
         "CARGO_PROFILE_", "CARGO_ALIAS_", "CARGO_CACHE_", "CARGO_RESOLVER_", "CARGO_INSTALL_", "RUSTUP_", "NVM_", "SDKMAN_", "PNPM_"

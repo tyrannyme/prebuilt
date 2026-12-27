@@ -49,4 +49,12 @@ test "a checkout whose name begins like the store's is not taken for it, nor the
     assert prebuilt.wrap.within(std.bytes.of_str("/w/one/x"), "/w/one", "/w/home")
 }
 
+test "two libraries are the same whatever their objects are called, and only then" {
+    let same = prebuilt.wrap.but_names(std.bytes.of_str("a.1ths156.rcgu.o/ code"), std.bytes.of_str("a.0lfg4mw.rcgu.o/ code"))
+    assert same
+    for other in ["b.0lfg4mw.rcgu.o/ code", "a.0lfg4mw.rcgu.o/ cope", "a.0lfg4mw.rcgu.x/ code", "a.0lfg4mw.rcgu.o/ code."] {
+        assert !prebuilt.wrap.but_names(std.bytes.of_str("a.1ths156.rcgu.o/ code"), std.bytes.of_str(other))
+    }
+}
+
 fn holds(s: str) -> bool { prebuilt.wrap.within(std.bytes.of_str(s), "/w/h", "/w/home") }

@@ -15,6 +15,7 @@ To use it, put this in ~/.cargo/config.toml or a project's .cargo/config.toml:
     rustc-wrapper = "prebuilt"
 
 PREBUILT=off       compiles as if it weren't there
+PREBUILT=prove     compiles what the store has, too, and compares the two
 PREBUILT_GB=30     how much the store may hold on each disk
 PREBUILT_HOME      where the notes are, ~/.cache/prebuilt
 PREBUILT_VIA       a program to start each compile through, such as a queue
@@ -86,6 +87,7 @@ fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } 
     print("\n")
     for span in [("last 24 hours", 86400i64), ("last 7 days", 604800i64)] {
         let (taken, made, saved, spent) = (0u64, 0u64, 0u64, 0u64)
+        let (proved, wrong) = (0u64, 0u64)
         for r in rows {
             if now - r.at > span.1 { continue }
             match r.how {
@@ -93,11 +95,14 @@ fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } 
                 "made" | "lent" => { made = made + 1; spent = spent + r.took }
                 _ => ()
             }
+            if r.how == "proved" { proved = proved + 1 }
+            if r.how == "wrong" { wrong = wrong + 1 }
         }
         let all = if taken + made == 0 { 1u64 } else { taken + made }
         let bar = taken * 20 / all
         print("  ${ink.faint(wide(span.0, 15))}${ink.good(std.text.repeat("█", bar))}${ink.faint(std.text.repeat("░", 20 - bar))}  ${ink.strong(right("${taken * 100 / all} %", 5))} taken   ${ink.strong(time(saved))} of compiling saved, ${time(spent)} done\n")
         print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(taken)} taken, ${count(made)} compiled")}\n")
+        if proved + wrong > 0 { print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(proved)} compiled again and the same")}${if wrong > 0 { ", ${ink.strong("${count(wrong)} not the same")}" } else { "" }}\n") }
     }
     print("\n")
     let most = prebuilt.tidy.limit(env)
@@ -112,7 +117,7 @@ fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let found: Vec<prebuilt.log.Row> = []
     for r in prebuilt.log.read(home) {
-        if r.how == "hit" || r.how == "wait" { continue }
+        if r.how == "hit" || r.how == "wait" || r.how == "proved" { continue }
         let mine = if what.is_empty() { cwd == r.tree || cwd.starts_with("${r.tree}/") } else { r.what == what || r.what == "$what (test)" }
         if mine { found.push(r.clone()) }
     }
@@ -121,10 +126,11 @@ fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
     for r in found[from..found.len()] {
         let reason = if !r.news.is_empty() { r.news.clone() } else { "nothing like it was kept" }
         if r.how == "failed" { reason = "it failed" }
+        if r.how == "wrong" { reason = "not as it was kept: ${r.why}" }
         print("  ${ink.strong(wide(r.what, 24))} ${right(time(r.took), 12)}  $reason\n")
         if !what.is_empty() { print("  ${ink.faint("${std.text.repeat(" ", 39)}in ${r.tree}")}\n") }
         if r.how == "lent" { print("  ${ink.faint("${std.text.repeat(" ", 39)}began from another checkout's state")}\n") }
-        if !r.why.is_empty() && r.how != "failed" { print("  ${ink.faint("${std.text.repeat(" ", 39)}not kept: ${r.why}")}\n") }
+        if !r.why.is_empty() && r.how != "failed" && r.how != "wrong" { print("  ${ink.faint("${std.text.repeat(" ", 39)}not kept: ${r.why}")}\n") }
     }
 }
 
