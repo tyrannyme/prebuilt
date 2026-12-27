@@ -90,8 +90,8 @@ fn Work.lookup(w: Work) -> Option<str> needs { prebuilt.store.Disk, std.sys.Cloc
     .None
 }
 
-/// Puts a result in its place, and says what the compiler said if `aloud`. None when a part of it is gone.
-fn Work.give(w: Work, key: str, aloud: bool) -> Option<u64> needs { prebuilt.store.Disk, std.sys.Clock, std.sys.Stdio } {
+/// Puts a result in its place, and says what the compiler said. None when a part of it is gone.
+fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.sys.Clock, std.sys.Stdio } {
     let path = "${w.s.home}/results/$key"
     let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
     let .Some(r) = read_result(text) else { return .None }
@@ -106,7 +106,7 @@ fn Work.give(w: Work, key: str, aloud: bool) -> Option<u64> needs { prebuilt.sto
         }
     }
     prebuilt.store.touch(path)
-    if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(w.h.p.here(said)))? } catch { _ => () } }
+    try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(w.h.p.here(said)))? } catch { _ => () }
     .Some(r.took)
 }
 
@@ -201,8 +201,8 @@ fn sources(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
 
 // ---- the compile ----
 
-/// Reads what the compiler says as it says it, passes it on in cargo's names, and keeps it.
-fn hear(p: prebuilt.call.Places, fd: i32) -> str needs { std.os.Libc, std.sys.Stdio } {
+/// Reads what the compiler says as it says it, passes it on in cargo's names if `aloud`, and keeps it.
+fn hear(p: prebuilt.call.Places, fd: i32, aloud: bool) -> str needs { std.os.Libc, std.sys.Stdio } {
     let all = ""
     let rest = std.bytes.Bytes.new()
     let buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
@@ -212,14 +212,14 @@ fn hear(p: prebuilt.call.Places, fd: i32) -> str needs { std.os.Libc, std.sys.St
         rest.push_bytes(buf[0..n.to_u64()])
         if std.bytes.rfind_byte(rest.view_of(), '\n') is .Some(at) {
             let text = p.told(std.text.from_utf8_lossy(rest.view_of()[0..at + 1]))
-            try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () }
+            if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () } }
             all.push(text)
             rest.consume(at + 1)
         }
     }
     if rest.len() > 0 {
         let text = p.told(std.text.from_utf8_lossy(rest.view_of()))
-        try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () }
+        if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () } }
         all.push(text)
     }
     all
@@ -227,7 +227,7 @@ fn hear(p: prebuilt.call.Places, fd: i32) -> str needs { std.os.Libc, std.sys.St
 
 /// Starts the compiler under the watcher and waits for it. `via` stands before it: a queue that a project has for its big
 /// compiles.
-fn Work.compile(w: Work, report: str) -> (u8, str)
+fn Work.compile(w: Work, report: str, aloud: bool) -> (u8, str)
     needs { prebuilt.store.Disk, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } fails { std.os.Errno } {
     let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
     let argv: Vec<str> = []
@@ -260,7 +260,7 @@ fn Work.compile(w: Work, report: str) -> (u8, str)
         prebuilt.os.Sys.leave(127)
     }
     let _ = prebuilt.os.Sys.close(ends.write)
-    let said = hear(w.h.p, ends.read)
+    let said = hear(w.h.p, ends.read, aloud)
     let _ = prebuilt.os.Sys.close(ends.read)
     let status = prebuilt.os.Status { value: 0 }
     let _ = prebuilt.os.Sys.waitpid(pid, mut status, 0)?
@@ -597,7 +597,7 @@ fn Work.log(w: Work, how: str, why: str, news: str, spent: u64, took: u64) needs
 fn Work.take(w: Work, begun: u64, waited: bool) -> Option<u8> needs { All } {
     let .Some(key) = w.lookup() else { return .None }
     if (w.h.env.get("PREBUILT") ?? "") == "prove" { return .Some(w.prove(key, begun)) }
-    let .Some(took) = w.give(key, true) else { return .None }
+    let .Some(took) = w.give(key) else { return .None }
     w.log(if waited { "wait" } else { "hit" }, "", "", since(begun), took)
     .Some(0)
 }
@@ -612,7 +612,7 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     let how = if w.lend_state() { "lent" } else { "made" }
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let (code, said) = try { w.compile(report, true)? } catch { std.os.Errno { .. } => (REFUSED, "") }
     let took = since(from)
     let why = if code == REFUSED { "this system lets nobody watch or mount" } else { if code != 0 { "it failed" } else { "" } }
     let end = End { said: "", files: [], deps_path: "", deps: "" }
@@ -669,13 +669,13 @@ fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
     let kept = read_result(std.sys.Fs.read_text("${w.s.home}/results/$key") ?? "")
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let (code, said) = try { w.compile(report, false)? } catch { std.os.Errno { .. } => (REFUSED, "") }
     let took = since(from)
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     if code == REFUSED { return code }
     let other = if code != 0 { "it fails to compile" } else { try { w.differs(kept, w.end(said)?) } catch { _ => "what it made isn't where it said" } }
-    // what is built on it is proved with what was kept
-    if code == 0 { let _ = w.give(key, false) }
+    // Cargo hears of it only now, for it goes on as soon as it does: what is built on this is proved with what was kept.
+    if code != 0 || w.give(key).is_none() { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(said))? } catch { _ => () } }
     w.log(if other.is_empty() { "proved" } else { "wrong" }, other, "", since(begun), took)
     code
 }
