@@ -209,11 +209,11 @@ fn size(path: str) -> Option<u64> needs { std.sys.Fs } {
     try { Option.Some(stat(path)?.len) } catch { _ => .None }
 }
 
-/// Says that something was wanted, for the tidying goes by age. Once an hour is enough: each change to the disk has to wait
-/// for every other program's.
+/// Says that something was wanted, for the tidying goes by age. Once in five minutes is enough: each change to the disk
+/// has to wait for every other program's. But not once an hour: what a build had taken since looked older than all it made.
 pub fn touch(path: str) needs { std.os.Libc, prebuilt.os.Sys, std.sys.Fs, std.sys.Clock } {
     let last = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => return }
-    if std.sys.Clock.wall().ns - last < 3600000000000 { return }
+    if std.sys.Clock.wall().ns - last < 300000000000 { return }
     let _ = prebuilt.os.Sys.utimensat(-100, prebuilt.os.cstr(path), 0, 0) ?? 0
 }
 

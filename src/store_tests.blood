@@ -36,6 +36,28 @@ test "a full store drops what was used longest ago, and keeps what a newer resul
     }
 }
 
+test "the compiler's large states never push out more than half of the results" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home")?
+        let s = prebuilt.store.open("${t.path()}/home", t.path())?
+        let result = fill(s, "result", 100000, 9000)?
+        // both newer than the result, and together more than all there is room for
+        let ages: [(str, i64); 2] = [("older", 200), ("newer", 100)]
+        for (name, age) in ages {
+            let state = "${s.disk}/states/$name/1"
+            std.sys.Fs.make_dir_all(state)?
+            prebuilt.store.put("$state/x", std.text.repeat("x", 90000))?
+            let at = std.sys.Clock.wall().ns - age * 1000000000
+            std.sys.Fs.set_times(state, .At(std.time.Timestamp { ns: at }), .At(std.time.Timestamp { ns: at }))?
+        }
+        let _ = prebuilt.tidy.tidy(s, 240000)?
+        assert s.find(result, 100000).is_some() && prebuilt.store.exists("${s.home}/results/result")
+        assert prebuilt.store.exists("${s.disk}/states/newer/1") && !prebuilt.store.exists("${s.disk}/states/older/1")
+    }
+}
+
 test "a folder's name is replaced only where it is the whole name" {
     assert prebuilt.call.swap("/a/b /a/bc /a/b/c:/a/b", "/a/b", "W") == "W /a/bc W/c:W"
     assert prebuilt.call.swap("/a/b.old/x", "/a/b", "W") == "/a/b.old/x"

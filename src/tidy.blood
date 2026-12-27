@@ -35,7 +35,7 @@ pub fn weigh(dir: str) -> u64 needs { std.sys.Fs } {
     n
 }
 
-/// Takes away what was used longest ago until the store fits in `most`, and says how many bytes went.
+/// Takes away what was used longest ago, and more of the states than of the results, until the store fits in `most`, and says how many bytes went.
 pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Disk, std.sys.Clock } fails { std.sys.IoError } {
     let now = std.sys.Clock.wall().ns
     let files: Map<str, (u64, i64)> = Map.new<str, (u64, i64)>()
@@ -91,8 +91,11 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
     things.sort_by { (a: Thing, b: Thing) -> std.Ordering => b.used.cmp(a.used) }
     let kept: Map<str, bool> = Map.new<str, bool>()
     let sum: u64 = 0
+    // A state is large and good for one crate's next change, a result for every build: half the room is the results' own
+    let states: u64 = 0
     let full = false
     for t in things {
+        if t.tree && states + t.own > most / 2 { prebuilt.wrap.remove(t.path); continue }
         let more = t.own
         for h in t.hashes { if !kept.contains(h) { if files.lookup(h) is .Some(f) { more = more + f.0 } } }
         if sum + more > room { full = true }
@@ -100,6 +103,7 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
             if t.tree { prebuilt.wrap.remove(t.path) } else { std.sys.Fs.remove(t.path) ?? () }
         } else {
             sum = sum + more
+            states = states + t.own
             for h in t.hashes { kept.insert(h.clone(), true) }
         }
     }
