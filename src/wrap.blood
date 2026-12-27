@@ -611,7 +611,21 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, begun: u64) -> u8 needs { All } 
         prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", "", 0, 0)
         return REFUSED
     } }
+    if (env.get("PREBUILT") ?? "") == "alone" { return w.alone(begun) }
     w.go(begun)
+}
+
+/// Compiles as always, but takes nothing from the store and keeps nothing in it: for a tool that wants what the compiler
+/// leaves behind. Its incremental state goes on from any other compile here, for all the names are the same.
+fn Work.alone(w: Work, begun: u64) -> u8 needs { All } {
+    let report = prebuilt.store.temp("${w.s.home}/locks/report")
+    let from = std.perf.now_ns()
+    let (code, said) = try { w.compile(report, true)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    std.os.unlink_bytes_quiet(std.bytes.of_str(report))
+    if code != 0 && ours(code, said) { return REFUSED }
+    if code == 0 { try { let _ = w.end(said)? } catch { _ => return REFUSED } }
+    w.log(if code == 0 { "alone" } else { "failed" }, "", "", since(begun), since(from))
+    code
 }
 
 /// Can it be this program's doing that a compile failed? A mistake in a crate has a place in its source. Without one, or
@@ -664,11 +678,13 @@ fn Work.take(w: Work, begun: u64, waited: bool) -> Option<u8> needs { All } {
 
 /// Takes the result, waits for it or makes it.
 fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
-    if w.take(begun, false) is .Some(code) { return code }
+    // for who wants the compiler's state of the project's own crates in this folder, and everybody else to have the results
+    let make = (w.h.env.get("PREBUILT") ?? "") == "make" && w.c.root.is_some()
+    if !make { if w.take(begun, false) is .Some(code) { return code } }
     let guess = w.guess()
     let (lock, waited) = hold(w.s, guess)
     // whoever compiled it meanwhile has kept it
-    if w.take(begun, waited) is .Some(code) { release(w.s, guess, lock); return code }
+    if !make { if w.take(begun, waited) is .Some(code) { release(w.s, guess, lock); return code } }
     let how = if w.lend_state() { "lent" } else { "made" }
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()

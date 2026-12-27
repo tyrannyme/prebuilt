@@ -449,6 +449,35 @@ test "when this program breaks in the middle, the compiler goes on without it" {
     }
 }
 
+test "alone it takes nothing and keeps nothing, and goes on from the same state" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] { w.tree(n, say("1"), "")? }
+        assert w.run("one")? == "1"
+        assert w.how("one", "app") == "made"
+        assert w.run_with("two", "PREBUILT=alone", "")? == "1"
+        for c in ["lib", "app"] { assert w.how("two", c) == "alone" }
+        let kept = sh(w.dir, "ls home/results | sort")?.stdout
+        w.write("two/lib/src/lib.rs", say("2"))?
+        assert w.run_with("two", "PREBUILT=alone", "")? == "2"
+        assert sh(w.dir, "ls home/results | sort")?.stdout == kept
+        // who makes them for all compiles its own crates, and the others get them
+        w.write("one/lib/src/lib.rs", say("2"))?
+        assert w.run_with("two", "touch lib/src/lib.rs; PREBUILT=make", "")? == "2"
+        for c in ["lib", "app"] { assert !w.took("two", c) }
+        assert w.run("one")? == "2"
+        for c in ["lib", "app"] { assert w.took("one", c) }
+        w.write("one/lib/src/lib.rs", say("1"))?
+        // what it left goes on in a compile as always
+        w.write("two/lib/src/lib.rs", say("3"))?
+        assert w.run("two")? == "3"
+        assert w.how("two", "lib") == "made"
+        assert w.run("one")? == "1"
+    }
+}
+
 test "a mistake is told once, and a build folder may be a link to elsewhere" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

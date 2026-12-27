@@ -15,6 +15,8 @@ To use it, put this in ~/.cargo/config.toml or a project's .cargo/config.toml:
     rustc-wrapper = "prebuilt"
 
 PREBUILT=off       compiles as if it weren't there
+PREBUILT=alone     compiles in its own way, but takes nothing and keeps nothing
+PREBUILT=make      compiles the project's own crates here, whatever the store has, and keeps them for all
 PREBUILT=prove     compiles what the store has, too, and compares the two
 PREBUILT_GB=30     how much the store may hold on each disk
 PREBUILT_HOME      where the notes are, ~/.cache/prebuilt
@@ -118,7 +120,7 @@ fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let found: Vec<prebuilt.log.Row> = []
     for r in prebuilt.log.read(home) {
-        if r.how == "hit" || r.how == "wait" || r.how == "proved" || r.how == "alike" { continue }
+        if r.how == "hit" || r.how == "wait" || r.how == "proved" || r.how == "alike" || r.how == "alone" { continue }
         let mine = if what.is_empty() { cwd == r.tree || cwd.starts_with("${r.tree}/") } else { r.what == what || r.what == "$what (test)" }
         if mine { found.push(r.clone()) }
     }
