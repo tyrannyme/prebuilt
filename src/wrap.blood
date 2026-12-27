@@ -371,7 +371,17 @@ fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) ->
     let vars = variables(end.deps)
     let q = prebuilt.key.questions(w.c, w.h, seen, [f.0.clone() for f in end.files], net, vars)
     let lines = match move q { .Set { lines } => lines, .Never { why } => return .No { why } }
+    for l in lines {
+        if l.starts_with("E ") && prebuilt.key.secret(l[2..l.len()].clone()) && w.h.env.get(l[2..l.len()].clone()).is_some() {
+            return .No { why: "it asked for ${l[2..l.len()]}, which may be a secret" }
+        }
+    }
     for f in end.files { if names(f.0, w.h.p, w.s.home) { lines.push("B place"); break } }
+    let secrets: Vec<str> = []
+    for e in w.h.env.entries_bytes() {
+        if e.value.len() >= 8 && prebuilt.key.secret(std.text.from_utf8_lossy(e.key)) { secrets.push(std.text.from_utf8_lossy(e.value)) }
+    }
+    if holds_any(end, secrets) { return .No { why: "a secret of the environment is in it" } }
     let answers = [prebuilt.key.answer(w.h, l) for l in lines]
     if prebuilt.key.changed(w.h, lines, answers, start) is .Some(why) { return .No { why } }
     let size: u64 = 0
@@ -400,6 +410,18 @@ fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) ->
     std.sys.Fs.make_dir_all("${w.s.home}/sets/${w.asked}")?
     prebuilt.store.put("${w.s.home}/sets/${w.asked}/${prebuilt.store.hex(std.hash.blake3(set))}", set)?
     .Yes { lines, answers, state: state_of(w.c, w.h.p, seen) }
+}
+
+/// Is one of these texts in what a compile made or said? A program holds what the crates it is linked from were given.
+fn holds_any(end: End, texts: Vec<str>) -> bool needs { std.os.Libc } {
+    for t in texts { if end.said.contains(t) || end.deps.contains(t) { return true } }
+    if texts.len() == 0 { return false }
+    for f in end.files {
+        let map = try { std.os.mmap_ro(f.0)? } catch { _ => return true }
+        defer { std.ReadMap.close(move map) ?? () }
+        for t in texts { if within(map.view_of(), t, "") { return true } }
+    }
+    false
 }
 
 // ---- incremental state ----

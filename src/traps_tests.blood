@@ -106,6 +106,13 @@ use proc_macro::TokenStream;
     std::fs::write(format!("{dir}/told.txt"), "x").unwrap();
     "1".parse().unwrap()
 }
+#[proc_macro] pub fn hang(_: TokenStream) -> TokenStream {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let top = std::path::Path::new(&dir).parent().unwrap().parent().unwrap();
+    std::fs::write(top.join("slow"), "x").unwrap();
+    for _ in 0..500 { if top.join("go").exists() { break } std::thread::sleep(std::time::Duration::from_millis(50)); }
+    "\"s\"".parse().unwrap()
+}
 #[proc_macro] pub fn slow(_: TokenStream) -> TokenStream {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let text = std::fs::read_to_string(format!("{dir}/secret.txt")).unwrap();
@@ -267,6 +274,24 @@ test "a variable that no macro asks for doesn't count, unless one reads them all
     }
 }
 
+test "a secret stays in its own checkout" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] { w.tree(n, "pub fn say() -> String { option_env!(\"MY_KEY\").unwrap_or(\"none\").into() }\n", "")? }
+        assert w.run_with("one", "MY_KEY=opensesame", "")? == "opensesame"
+        assert w.how("one", "lib").contains("may be a secret")
+        assert w.run_with("two", "MY_KEY=opensesame", "")? == "opensesame"
+        assert !w.took("two", "lib")
+        // without it there is nothing to hide
+        let _ = sh(w.dir, "touch one/lib/src/lib.rs two/lib/src/lib.rs")?
+        assert w.run("one")? == "none"
+        assert w.how("one", "lib") == "made"
+        assert sh(w.dir, "grep -rqa opensesame home/files home/sets home/results home/log home/states")?.status is .Code(1)
+    }
+}
+
 test "env! and option_env! count" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?
@@ -415,11 +440,10 @@ test "when this program breaks in the middle, the compiler goes on without it" {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?
         defer std.r#test.TempDir.close_quiet(move t)
         let w = World.new(t.path())?
-        w.tree("one", say("mac::slow!()"), READS)?
-        w.write("one/lib/secret.txt", "s")?
+        w.tree("one", say("mac::hang!()"), READS)?
         // the one that does the work: its parent is this program, and it isn't the watcher
         let hit = "for n in $$(pgrep -x $$(basename ${w.bin})); do p=/proc/$$n; up=$$(awk '/^PPid/{print $$2}' $$p/status 2>/dev/null); [ $$p/exe -ef ${w.bin} ] && [ $$p/cwd -ef ${w.dir}/one ] && [ /proc/$$up/exe -ef ${w.bin} ] && ! grep -qa :watch $$p/cmdline && kill -9 $$n && touch ../killed; done"
-        let o = sh("${w.dir}/one", "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; cargo build -q & b=$$!; for i in $$(seq 400); do [ -e ../slow ] && break; sleep 0.05; done; $hit; wait $$b && target/debug/app")?
+        let o = sh("${w.dir}/one", "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; cargo build -q & b=$$!; for i in $$(seq 400); do [ -e ../slow ] && break; sleep 0.05; done; $hit; touch ../go; wait $$b && target/debug/app")?
         assert prebuilt.store.exists("${w.dir}/killed")
         assert o.stdout.trim() == "s"
     }
