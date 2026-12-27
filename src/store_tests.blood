@@ -40,3 +40,13 @@ test "a folder's name is replaced only where it is the whole name" {
     assert prebuilt.call.swap("/a/b /a/bc /a/b/c:/a/b", "/a/b", "W") == "W /a/bc W/c:W"
     assert prebuilt.call.swap("/a/b.old/x", "/a/b", "W") == "/a/b.old/x"
 }
+
+test "a checkout whose name begins like the store's is not taken for it, nor the store for the checkout" {
+    assert !holds("in /w/home/out/1 and /w/home")
+    assert holds("in /w/home/out/1 and /w/h/src")
+    assert holds("/w/hom") && holds("/w/h")
+    assert !holds("/w/")
+    assert prebuilt.wrap.within(std.bytes.of_str("/w/one/x"), "/w/one", "/w/home")
+}
+
+fn holds(s: str) -> bool { prebuilt.wrap.within(std.bytes.of_str(s), "/w/h", "/w/home") }

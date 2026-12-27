@@ -307,15 +307,27 @@ fn variables(deps: str) -> Vec<str> {
 }
 
 /// Does a file say where its checkout or its build folder is? The compiler isn't told, but a macro may ask.
-fn names(path: str, p: prebuilt.call.Places) -> bool needs { std.os.Libc } {
+fn names(path: str, p: prebuilt.call.Places, home: str) -> bool needs { std.os.Libc } {
     let map = try { std.os.mmap_ro(path)? } catch { _ => return true }
     defer { std.ReadMap.close(move map) ?? () }
-    let found = within(map.view_of(), p.target)
-    if p.root is .Some(root) { found = found || within(map.view_of(), root) }
+    let found = within(map.view_of(), p.target, home)
+    if p.root is .Some(root) { found = found || within(map.view_of(), root, home) }
     found
 }
 
-fn within(all: [u8], s: str) -> bool { std.bytes.find(all, 0, all.len(), std.bytes.of_str(s)) < all.len() }
+/// The store's own folder is the same for all, also where its name begins like the checkout's. What else begins like it
+/// counts: texts stand in a program with nothing between them, so there is no telling where a name ends.
+pub fn within(all: [u8], s: str, home: str) -> bool {
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find(all, at, all.len(), std.bytes.of_str(s))
+        if at >= all.len() { return false }
+        let end = at + home.len()
+        if !home.starts_with(s) || end > all.len() || std.bytes.find(all, at, end, std.bytes.of_str(home)) != at { return true }
+        at = end
+    }
+    false
+}
 
 /// What a compile left: what the compiler said, the files it made as they are now, and its list of what it read.
 struct End { said: str, files: Vec<(str, std.sys.Stat)>, deps_path: str, deps: str }
@@ -359,7 +371,7 @@ fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) ->
     let vars = variables(end.deps)
     let q = prebuilt.key.questions(w.c, w.h, seen, [f.0.clone() for f in end.files], net, vars)
     let lines = match move q { .Set { lines } => lines, .Never { why } => return .No { why } }
-    for f in end.files { if names(f.0, w.h.p) { lines.push("B place"); break } }
+    for f in end.files { if names(f.0, w.h.p, w.s.home) { lines.push("B place"); break } }
     let answers = [prebuilt.key.answer(w.h, l) for l in lines]
     if prebuilt.key.changed(w.h, lines, answers, start) is .Some(why) { return .No { why } }
     let size: u64 = 0
