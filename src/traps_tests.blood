@@ -427,7 +427,7 @@ test "what is compiled again to prove it comes out as it was kept, unless a macr
         assert w.run_with("two", "PREBUILT=prove", "")? == "same"
         for c in ["mac", "lib", "app"] { assert "$c ${w.how("two", c)}" == "$c proved" }
         let _ = w.run("three")?
-        for c in ["lib", "app"] { assert w.how("three", c) == "made" }
+        for c in ["lib", "app"] { assert !w.took("three", c) }
         let _ = w.run_with("four", "PREBUILT=prove", "")?
         assert w.how("four", "lib").starts_with("wrong: liblib-")
         // it is built on what was kept all the same
