@@ -33,6 +33,8 @@ Two checkouts would still differ by their paths. So the compiler runs in a mount
 
 A crate that bakes its folder in with `env!("CARGO_MANIFEST_DIR")` really is different in each checkout, and so is every crate that uses it. `prebuilt why` names such crates.
 
+`PREBUILT=prove` puts that to the test on your own project: it compiles what the store has, too, and compares the two. A crate can differ without being wrong, because rustc writes slightly other metadata when it starts from incremental state.
+
 ## Commands
 
 ```

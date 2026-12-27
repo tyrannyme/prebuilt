@@ -674,8 +674,8 @@ fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     if code == REFUSED { return code }
     let other = if code != 0 { "it fails to compile" } else { try { w.differs(kept, w.end(said)?) } catch { _ => "what it made isn't where it said" } }
-    // so that what is built on it is asked for by the same names
-    if other.is_empty() { let _ = w.give(key, false) }
+    // what is built on it is proved with what was kept
+    if code == 0 { let _ = w.give(key, false) }
     w.log(if other.is_empty() { "proved" } else { "wrong" }, other, "", since(begun), took)
     code
 }
