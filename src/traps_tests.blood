@@ -39,8 +39,8 @@ fn World.run_with(w: World, tree: str, before: str, args: str) -> str needs { st
 
 /// How the last call for a crate went in a checkout.
 fn World.how(w: World, tree: str, what: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    // what was made is kept, and written down, behind cargo's back
-    try { let _ = sh(w.dir, "for i in $$(seq 400); do [ -z \"$$(ls home/locks)\" ] && break; sleep 0.05; done")? } catch { _ => () }
+    // what was made is kept, and written down, behind cargo's back, and sooner when somebody wants it
+    try { let _ = sh(w.dir, "for i in $$(seq 400); do l=$$(ls home/locks | grep -v wanted); [ -z \"$$l\" ] && break; for n in $$l; do touch home/locks/$$n.wanted; done; sleep 0.05; done")? } catch { _ => () }
     let last = "nothing"
     for r in prebuilt.log.read("${w.dir}/home") {
         if r.what == what && r.tree == "${w.dir}/$tree" { last = if r.why.is_empty() { r.how.clone() } else { "${r.how}: ${r.why}" } }
@@ -430,6 +430,26 @@ test "five checkouts at once compile once" {
             if w.how(n, "lib") == "made" { made = made + 1 }
         }
         assert made == 1
+    }
+}
+
+test "a big result is kept when it has gone cold, or as soon as somebody wants it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] {
+            w.tree(n, "pub static BIG: &[u8] = include_bytes!(\"big\");\n${say("BIG[7]")}", "")?
+            let _ = sh("${w.dir}/$n", "head -c 40000000 /dev/zero > lib/src/big")?
+        }
+        assert w.run("one")? == "0"
+        // the keeper is still waiting
+        assert sh(w.dir, "ls home/locks")?.stdout != ""
+        assert sh(w.dir, "ls home/results | wc -l")?.stdout.trim() == "0"
+        let begun = std.perf.now_ns()
+        assert w.run("two")? == "0"
+        assert (std.perf.now_ns() - begun) / 1000000000 < 20
+        assert w.how("two", "lib") == "wait"
     }
 }
 

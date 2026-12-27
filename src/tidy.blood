@@ -72,6 +72,11 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
         }
         things.push(Thing { used: st.modified.ns, path, hashes, own: 0, tree: false })
     }
+    // what a compile that was killed left; nobody waits for a day
+    for l in std.sys.Fs.list("${s.home}/locks")? {
+        let old = try { now - std.sys.Fs.stat("${s.home}/locks/${l.name}")?.changed.ns > HOUR * 24 } catch { _ => false }
+        if old { std.sys.Fs.remove("${s.home}/locks/${l.name}") ?? () }
+    }
     for d in ["out", "sets"] {
         for o in std.sys.Fs.list("${s.home}/$d")? {
             let path = "${s.home}/$d/${o.name}"

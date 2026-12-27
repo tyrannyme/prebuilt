@@ -121,7 +121,12 @@ fn hold(s: prebuilt.store.Store, name: str) -> (i32, bool) needs { prebuilt.stor
         if fd < 0 { return (-1, waited) }
         // LOCK_EX and LOCK_NB
         let mine = try { let _ = std.os.Libc.flock(fd, 6)?; true } catch { _ => false }
-        if !mine { waited = true; let _ = std.os.Libc.flock(fd, 2) ?? 0 }
+        if !mine {
+            waited = true
+            // so that who holds it doesn't take its time to keep the result
+            try { prebuilt.store.put("$path.wanted", "")? } catch { _ => () }
+            let _ = std.os.Libc.flock(fd, 2) ?? 0
+        }
         // whoever held it may have taken the file away
         let same = try { std.sys.stat_ino(std.os.stat_bytes(std.bytes.of_str(path))?) == ino(fd) } catch { _ => false }
         if same { return (fd, waited) }
@@ -138,8 +143,27 @@ fn ino(fd: i32) -> u64 needs { std.os.Libc } {
 
 fn release(s: prebuilt.store.Store, name: str, fd: i32) needs { prebuilt.store.Disk } {
     if fd < 0 { return }
+    std.os.unlink_bytes_quiet(std.bytes.of_str("${s.home}/locks/$name.wanted"))
     std.os.unlink_bytes_quiet(std.bytes.of_str("${s.home}/locks/$name"))
     let _ = prebuilt.os.Sys.close(fd)
+}
+
+/// Bytes that are kept at once.
+const LIGHT: u64 = 32000000
+/// How often to look whether anybody waits, for as long as it takes the system to write what was made to the disk: half a
+/// minute, and a bit.
+const LOOKS: u64 = 140
+
+/// Waits before something big is kept, until it is on the disk by itself or somebody wants it. Sharing blocks means having
+/// them written, and who edits a big crate again and again would make the disk write hundreds of megabytes each time, for a
+/// result that is gone a minute later. Says whether everything is still as it was made.
+fn Work.patience(w: Work, end: End, guess: str) -> bool needs { prebuilt.store.Disk } {
+    for _ in 0..LOOKS {
+        for f in end.files { if !(try { same(prebuilt.store.stat(f.0)?, f.1) } catch { _ => false }) { return false } }
+        if prebuilt.store.exists("${w.s.home}/locks/$guess.wanted") { return true }
+        let _ = prebuilt.os.Sys.usleep(250000u32)
+    }
+    true
 }
 
 /// Two compiles that are asked the same and have the same sources in reach are the same work, as far as anyone can tell
@@ -320,11 +344,15 @@ fn same(now: std.sys.Stat, was: std.sys.Stat) -> bool {
     now.dev == was.dev && now.inode == was.inode && now.len == was.len && now.modified.ns <= was.modified.ns
 }
 
+const OVERTAKEN: str = "another compile followed"
+/// Milliseconds of a compile whose incremental state is worth keeping.
+const HEAVY: u64 = 1000
+
 /// What was kept: the questions with their answers and the folder of the incremental state, or why nothing was.
 enum Kept { Yes { lines: Vec<str>, answers: Vec<str>, state: str }, No { why: str } }
 
 /// Keeps what a compile made.
-fn Work.keep(w: Work, end: End, report: str, took: u64) -> Kept
+fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) -> Kept
     needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let .Some((seen, net, start)) = read_report(report) else { return .No { why: "the watcher has no report" } }
     let made: Vec<prebuilt.store.Made> = []
@@ -333,13 +361,18 @@ fn Work.keep(w: Work, end: End, report: str, took: u64) -> Kept
     let lines = match move q { .Set { lines } => lines, .Never { why } => return .No { why } }
     for f in end.files { if names(f.0, w.h.p) { lines.push("B place"); break } }
     let answers = [prebuilt.key.answer(w.h, l) for l in lines]
+    if prebuilt.key.changed(w.h, lines, answers, start) is .Some(why) { return .No { why } }
+    let size: u64 = 0
+    for f in end.files { size = size + f.1.len }
+    if patient is .Some(guess) && (size > LIGHT || took >= HEAVY && w.c.states.is_some()) {
+        if !w.patience(end, guess) { return .No { why: OVERTAKEN } }
+    }
     for f in end.files {
         let hash = w.s.keep(w.h.k, f.0)?
         // another compile of the same crate may have put its own there by now
-        if !same(prebuilt.store.stat(f.0)?, f.1) { return .No { why: "another compile followed at once" } }
+        if !same(prebuilt.store.stat(f.0)?, f.1) { return .No { why: OVERTAKEN } }
         made.push(prebuilt.store.Made { name: f.0[w.c.out_dir.len() + 1..f.0.len()].clone(), hash, len: f.1.len, mode: (f.1.mode & 0x1ff).to_u32(), text: false })
     }
-    if prebuilt.key.changed(w.h, lines, answers, start) is .Some(why) { return .No { why } }
     if !end.deps_path.is_empty() {
         let text = w.h.p.common(end.deps)
         made.push(prebuilt.store.Made {
@@ -577,7 +610,7 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     if child == .Some(false) { return code }
     let news = ""
     if why.is_empty() {
-        let (not, new) = w.keep_all(end, report, took)
+        let (not, new) = w.keep_all(end, report, took, if child == .Some(true) { .Some(guess.clone()) } else { .None })
         why = not
         news = new
     }
@@ -593,12 +626,12 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
 
 /// Keeps the result, and the incremental state of a compile that was worth one. Says why not, and what
 /// was new.
-fn Work.keep_all(w: Work, end: End, report: str, took: u64) -> (str, str) needs { All } {
+fn Work.keep_all(w: Work, end: End, report: str, took: u64, patient: Option<str>) -> (str, str) needs { All } {
     try {
-        match w.keep(end, report, took)? {
+        match w.keep(end, report, took, patient)? {
             .No { why } => (why, ""),
             .Yes { lines, answers, state } => {
-                if took >= 1000 && !state.is_empty() { try { w.keep_state(state, lines, answers)? } catch { _ => () } }
+                if took >= HEAVY && !state.is_empty() { try { w.keep_state(state, lines, answers)? } catch { _ => () } }
                 ("", w.news(lines, answers))
             }
         }

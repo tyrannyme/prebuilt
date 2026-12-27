@@ -26,6 +26,7 @@ pub extern service Sys {
     fn pwrite(fd: i32, bytes: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
     fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
     fn utimensat(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn usleep(us: u32) -> i32 = "usleep"
     fn setsid() -> i32 = "setsid"
     fn nice(by: i32) -> i32 = "nice"
     fn getuid() -> u32 = "getuid"
