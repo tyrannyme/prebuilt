@@ -23,7 +23,7 @@ Then build as always. The next worktree, on any branch and in any folder, takes 
 - **It gives finished results away.** Libraries, procedural macros, linked programs, tests and clippy's findings. On btrfs a copy shares its blocks with the store, so it takes next to no disk.
 - **It lends rustc's incremental state.** When a checkout edits a big crate it never compiled itself, rustc starts from the state of the checkout that is most alike, and compiles the difference.
 - **It compiles a thing once at a time.** When two checkouts want the same crate, one compiles it and the other waits for the result.
-- **It looks after itself.** The store stays under 30 GB on each disk, and what was used longest ago goes first.
+- **It looks after itself.** The store stays under 30 GB on each disk, or under half of that while less than a twentieth of the disk is free, and what was used longest ago goes first. A file that was damaged is found when it is wanted, and made anew.
 
 ## How it knows that a result fits
 

@@ -16,13 +16,22 @@ pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
     if now - last < EVERY { return }
     try { prebuilt.store.put(stamp, "")? } catch { _ => return }
     if !(prebuilt.os.alone([]) ?? false) { return }
-    let _ = tidy(s, limit(std.sys.Env.snapshot())) ?? 0
+    let _ = tidy(s, room(s.disk, limit(std.sys.Env.snapshot()))) ?? 0
     prebuilt.os.Sys.leave(0)
 }
 
 pub fn limit(env: std.sys.EnvMap) -> u64 {
     (std.num.parse_u64(env.get("PREBUILT_GB") ?? "") ?? MOST) * 1000000000
 }
+
+/// What the store may take now: half as much on a disk with less than a twentieth free, for others need it more.
+pub fn room(disk: str, most: u64) -> u64 needs { prebuilt.os.Sys } {
+    let r = prebuilt.os.Room { block: 0, part: 0, all: 0, free: 0, ours: 0, rest: [0u64; 9] }
+    let _ = prebuilt.os.Sys.statvfs(prebuilt.os.cstr(disk), mut r) ?? 0
+    makes_do(most, r.ours, r.all)
+}
+
+pub fn makes_do(most: u64, free: u64, all: u64) -> u64 { if free < all / 20 { most / 2 } else { most } }
 
 struct Thing { used: i64, path: str, hashes: Vec<str>, own: u64, tree: bool }
 
@@ -85,9 +94,9 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
             if old { prebuilt.wrap.remove(path) }
         }
     }
-    if total <= most { return 0 }
-    // down to nine tenths, so that the next result doesn't tidy again
-    let room = most / 10 * 9
+    // before it is full, for it goes on growing until the next time, and far enough down not to be back at once
+    if total <= most / 10 * 9 { return 0 }
+    let room = most / 10 * 8
     things.sort_by { (a: Thing, b: Thing) -> std.Ordering => b.used.cmp(a.used) }
     let kept: Map<str, bool> = Map.new<str, bool>()
     let sum: u64 = 0

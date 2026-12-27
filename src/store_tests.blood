@@ -36,6 +36,12 @@ test "a full store drops what was used longest ago, and keeps what a newer resul
     }
 }
 
+test "the store makes do with half when the disk is nearly full" {
+    assert prebuilt.tidy.makes_do(30, 50, 1000) == 30
+    assert prebuilt.tidy.makes_do(30, 49, 1000) == 15
+    provide { prebuilt.os.Sys } { assert prebuilt.tidy.room("/nowhere", 30) == 30 }
+}
+
 test "the compiler's large states never push out more than half of the results" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

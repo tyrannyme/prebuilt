@@ -9,6 +9,11 @@ pub struct Status { value: i32 }
 @derive(Copy)
 pub struct Pair { read: i32, write: i32 }
 
+/// `struct statvfs`: the sizes of a disk, in blocks of `part` bytes.
+@repr(C)
+@derive(Copy)
+pub struct Room { block: u64, part: u64, all: u64, free: u64, ours: u64, rest: [u64; 9] }
+
 pub extern service Sys {
     fn fork() -> i32 fails { std.os.Errno } = "fork"
     fn ptrace(req: i64, pid: i32, addr: u64, data: u64) -> i64 fails { std.os.Errno } = "ptrace"
@@ -26,6 +31,7 @@ pub extern service Sys {
     fn pwrite(fd: i32, bytes: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
     fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
     fn utimensat(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn statvfs(@ptr path: [u8], mut into: Room) -> i32 fails { std.os.Errno } = "statvfs"
     fn usleep(us: u32) -> i32 = "usleep"
     fn setsid() -> i32 = "setsid"
     fn nice(by: i32) -> i32 = "nice"

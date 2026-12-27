@@ -172,16 +172,21 @@ pub fn Store.keep(s: Store, k: Known, path: str) -> str
     let .Some(h) = read_hash(t) else { fail std.os.Errno { code: 5 } }
     let name = hex(h)
     let to = s.path(name)
-    if exists(to) {
-        // it is wanted again: the tidying goes by age
-        std.sys.Fs.remove(t)?
-        touch(to)
-    } else {
-        std.sys.Fs.make_dir_all(std.path.parent(to) ?? s.disk)?
-        std.sys.Fs.rename(t, to)?
-    }
+    if s.sound(k, name, stat(t)?.len) is .Some(_) { std.sys.Fs.remove(t)?; return name }
+    std.sys.Fs.make_dir_all(std.path.parent(to) ?? s.disk)?
+    std.sys.Fs.rename(t, to)?
+    k.learn(stat(to)?, h, 0, true)
     // the file it came from has the same content, unless it changed since, and then its times did
     name
+}
+
+/// Where a file of the store is, when it is still what its name says. It is read again only when somebody has touched it
+/// since: its change time tells. One that was damaged goes, so that whoever wants it makes it anew.
+pub fn Store.sound(s: Store, k: Known, hash: str, len: u64) -> Option<str> needs { Disk, std.sys.Clock } {
+    let .Some(at) = s.find(hash, len) else { return .None }
+    if k.hash(at) is .Some(h) { if hex(h) == hash { return .Some(at) } }
+    std.os.unlink_bytes_quiet(std.bytes.of_str(at))
+    .None
 }
 
 /// Where a file of the store is, brought here from another disk when it is only there.
@@ -222,7 +227,7 @@ pub struct Made { name: str, hash: str, len: u64, mode: u32, text: bool }
 
 /// Puts a stored file in its place, in one step.
 pub fn Store.give(s: Store, k: Known, m: Made, to: str) -> bool needs { Disk, std.sys.Clock } {
-    let .Some(from) = s.find(m.hash, m.len) else { return false }
+    let .Some(from) = s.sound(k, m.hash, m.len) else { return false }
     try {
         // straight to its place: cargo takes nothing for made before this program says so
         std.os.unlink_bytes_quiet(std.bytes.of_str(to))
@@ -245,8 +250,8 @@ pub fn Store.text(s: Store, hash: str, len: u64) -> Option<str> needs { Disk } {
 pub fn Store.keep_text(s: Store, k: Known, text: str) -> str
     needs { Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let name = hex(std.hash.blake3(text))
-    let to = s.path(name)
-    if exists(to) { touch(to) } else {
+    if s.sound(k, name, text.len()) is .None {
+        let to = s.path(name)
         std.sys.Fs.make_dir_all(std.path.parent(to) ?? s.disk)?
         put(to, text)?
     }
@@ -278,7 +283,8 @@ fn top(path: str) -> str needs { std.sys.Fs, prebuilt.os.Sys } {
 pub fn open(home: str, target: str) -> Store needs { Disk } fails { std.sys.IoError } {
     for d in ["sets", "results", "out", "locks", "ws", "to"] { std.sys.Fs.make_dir_all("$home/$d")? }
     let ear = "$home/ear.so"
-    if !exists(ear) { std.sys.Fs.write_atomic(ear, prebuilt.ear.library())? }
+    let library = prebuilt.ear.library()
+    if read_hash(ear) != .Some(std.hash.blake3(library)) { std.sys.Fs.write_atomic(ear, library)? }
     let list = try { std.sys.Fs.read_text("$home/disks")? } catch { _ => "" }
     let disks: Vec<str> = [home.clone()]
     for l in list.lines() { if !l.is_empty() { disks.push(l.clone()) } }

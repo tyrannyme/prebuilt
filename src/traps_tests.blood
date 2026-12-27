@@ -613,17 +613,152 @@ test "a compile that is killed leaves nothing wrong behind" {
     }
 }
 
-test "a damaged store is an empty one" {
+/// Damages every file of the store that has some size, as `how` says, and leaves the times that a program can set.
+fn World.damage(w: World, how: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let change = match how {
+        "cut" => "truncate -s $$((n / 2)) $$f"
+        "empty" => "truncate -s 0 $$f"
+        _ => "for i in 1 2 3 4 5 6 7 8; do printf '\\377' | dd of=$$f bs=1 seek=$$((RANDOM * RANDOM % n)) conv=notrunc 2>/dev/null; done"
+    }
+    let _ = sh("${w.dir}/home", "chmod -R u+w .; for f in $$(find files results sets out states ear.so -type f -size +20c); do touch -r $$f ../times; n=$$(stat -c %s $$f); $change; touch -r ../times $$f; done")?
+}
+
+@timeout(ms: 600000)
+test "a damaged store gives nothing wrong away, and is whole again once somebody has built" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?
         defer std.r#test.TempDir.close_quiet(move t)
         let w = World.new(t.path())?
-        for n in ["one", "two", "three"] { w.tree(n, say("5"), "")? }
-        assert w.run("one")? == "5"
-        let _ = sh("${w.dir}/home", "chmod -R u+w .; find files -type f -exec truncate -s 3 {} +; head -c 200000 /dev/urandom | dd of=known conv=notrunc 2>/dev/null")?
-        assert w.run("two")? == "5"
-        let _ = sh("${w.dir}/home", "find results -type f -exec truncate -s 40 {} +; find sets -type f -exec truncate -s 90 {} +")?
-        assert w.run("three")? == "5"
+        for how in ["flip", "cut", "empty"] {
+            for n in ["one", "two", "three"] {
+                w.tree("$how$n", "${say("inside()")}include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n// $how\n", "")?
+                w.write("$how$n/lib/build.rs", "fn main() { std::fs::write(format!(\"{}/made.rs\", std::env::var(\"OUT_DIR\").unwrap()), \"fn inside() -> &'static str { \\\"$how\\\" }\").unwrap(); }\n")?
+            }
+            assert w.run("${how}one")? == how
+            assert w.how("${how}one", "lib") == "made"
+            w.damage(how)?
+            assert w.run("${how}two")? == how
+            assert w.how("${how}two", "lib") == "made"
+            assert w.run("${how}three")? == how
+            assert w.took("${how}three", "build_script_build") && w.took("${how}three", "lib") && w.took("${how}three", "app")
+        }
+        let _ = sh("${w.dir}/home", "head -c 200000 /dev/urandom | dd of=known conv=notrunc 2>/dev/null")?
+        w.tree("last", say("5"), "")?
+        assert w.run("last")? == "5"
+    }
+}
+
+test "what lies outside the checkout counts, and what a macro runs there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let asks = "#[proc_macro] pub fn text(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", std::fs::read_to_string(\"${w.dir}/text\").unwrap()).parse().unwrap() }\n#[proc_macro] pub fn runs(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", String::from_utf8(std::process::Command::new(\"${w.dir}/prog\").output().unwrap().stdout).unwrap()).parse().unwrap() }\n"
+        for n in ["one", "two", "three"] { w.tree(n, "pub fn say() -> String { format!(\"{}{}\", mac::text!(), mac::runs!()) }\n", asks)? }
+        w.write("text", "a")?
+        w.write("prog", "#!/bin/sh\nprintf 1\n")?
+        let _ = sh(w.dir, "chmod +x prog")?
+        assert w.run("one")? == "a1"
+        w.write("text", "b")?
+        assert w.run("two")? == "b1"
+        w.write("prog", "#!/bin/sh\nprintf 2\n")?
+        let _ = sh(w.dir, "chmod +x prog")?
+        assert w.run("three")? == "b2"
+    }
+}
+
+test "what a build script reads and tells nobody counts, in another checkout and in a clean folder of this one" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] {
+            w.tree(n, "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\n", "")?
+            // it says that only itself matters
+            w.write("$n/lib/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); let all = format!(\"{}{}{}\", std::fs::read_to_string(\"data\").unwrap(), std::env::var(\"MY_THING\").unwrap(), String::from_utf8(std::process::Command::new(\"${w.dir}/prog\").output().unwrap().stdout).unwrap()); std::fs::write(format!(\"{}/made.rs\", std::env::var(\"OUT_DIR\").unwrap()), format!(\"pub fn say() -> String {{ {all:?}.into() }}\")).unwrap(); }\n")?
+            w.write("$n/lib/data", n)?
+        }
+        w.write("prog", "#!/bin/sh\nprintf 1\n")?
+        let _ = sh(w.dir, "chmod +x prog")?
+        assert w.run_with("one", "MY_THING=x", "")? == "onex1"
+        assert w.run_with("two", "MY_THING=y", "")? == "twoy1"
+        w.write("one/lib/data", "new")?
+        w.write("prog", "#!/bin/sh\nprintf 2\n")?
+        let _ = sh(w.dir, "chmod +x prog")?
+        assert w.run_with("one", "MY_THING=z CARGO_TARGET_DIR=clean", "")? == "newz2"
+    }
+}
+
+test "files as old as each other are told apart by what is in them" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let old = "find one two -path '*/target' -prune -o -exec touch -h -d 2020-01-01 {} +"
+        for n in ["one", "two"] {
+            w.tree(n, "include!(\"part.rs\");\n", "")?
+            w.write("$n/lib/src/part.rs", "pub fn say() -> String { format!(\"$n{}\", include_str!(\"../data\")) }\n")?
+            w.write("$n/lib/data", if n == "one" { "1" } else { "2" })?
+        }
+        let _ = sh(w.dir, old)?
+        assert w.run("one")? == "one1"
+        assert w.run("two")? == "two2"
+        // the one becomes the other, with the time it had: a clean build folder must say so
+        let _ = sh(w.dir, "cp two/lib/src/part.rs one/lib/src/part.rs; cp two/lib/data one/lib/data; $old")?
+        assert w.run_with("one", "CARGO_TARGET_DIR=clean", "")? == "two2"
+    }
+}
+
+/// What the library says of a word, of a macro that takes its time, and of a file.
+fn slowly(word: str) -> str { "pub fn say() -> String { format!(\"$word{}{}\", mac::hang!(), include_str!(\"../data\").trim()) }\n" }
+
+test "what changes while it is compiled gives nobody the other text" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        for round in ["source", "file"] {
+            let w = World.new("${t.path()}/$round")?
+            let file = if round == "file" { "data" } else { "src/lib.rs" }
+            for n in ["edited", "same", "first"] { w.tree(n, slowly("a"), READS)?; w.write("$n/lib/data", "x")? }
+            w.write("now", if round == "file" { "y" } else { slowly("b") })?
+            let _ = sh(w.dir, "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; (cd edited; exec cargo build -q) & for i in $$(seq 400); do [ -e slow ] && break; sleep 0.05; done; cp now edited/lib/$file; touch go; wait; cp now same/lib/$file")?
+            let new = if round == "file" { "asy" } else { "bsx" }
+            assert w.run("same")? == new
+            assert w.run("first")? == "asx"
+            assert w.run("edited")? == new
+        }
+    }
+}
+
+test "one broken checkout of four that begin at once is the only one that fails" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let all = ""
+        for n in ["a", "b", "c", "d"] {
+            w.tree(n, "${say("1")}#[test] fn same() { assert_eq!(say(), \"1\") }\n#[test] fn marked() { assert_ne!(include_str!(\"mark\"), \"c\") }\n", "")?
+            w.write("$n/lib/src/mark", n)?
+            all.push("(cd $n; cargo test -q -p lib > ../$n.out 2>&1; echo $$? > ../$n.code) & ")
+        }
+        let _ = sh(w.dir, "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; $all wait")?
+        for n in ["a", "b", "c", "d"] {
+            assert (std.sys.Fs.read_text("${w.dir}/$n.code")? == "0\n") == (n != "c")
+            assert std.sys.Fs.read_text("${w.dir}/$n.out")?.contains(if n == "c" { "1 passed; 1 failed" } else { "2 passed; 0 failed" })
+        }
+    }
+}
+
+test "who waits for a compile that is killed makes it itself" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "two"] { w.tree(n, say("mac::hang!()"), READS)? }
+        let _ = sh(w.dir, "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; (cd one; exec setsid cargo build -q) & for i in $$(seq 400); do [ -e slow ] && break; sleep 0.05; done; (cd two; cargo run -q > ../two.out 2>&1) & for i in $$(seq 400); do ls home/locks | grep -q wanted && touch waits && break; sleep 0.05; done; for p in /proc/[0-9]*; do [ $$p/exe -ef ${w.bin} ] && [ $$p/cwd -ef one ] && kill -9 $${p#/proc/}; done; touch go; wait")?
+        assert prebuilt.store.exists("${w.dir}/waits")
+        assert std.sys.Fs.read_text("${w.dir}/two.out")? == "s\n"
+        assert w.run("one")? == "s"
     }
 }
 

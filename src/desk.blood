@@ -159,7 +159,7 @@ fn check(home: str, ink: Ink) -> u8 needs { prebuilt.wrap.All } {
 fn clean(home: str, most: u64) needs { prebuilt.wrap.All } {
     let gone: u64 = 0
     for d in disks(home) {
-        gone = gone + (prebuilt.tidy.tidy(prebuilt.store.Store { home: home.clone(), disk: d.clone(), others: [] }, most) ?? 0)
+        gone = gone + (prebuilt.tidy.tidy(prebuilt.store.Store { home: home.clone(), disk: d.clone(), others: [] }, prebuilt.tidy.room(d, most)) ?? 0)
     }
     print(if gone == 0 { "It fits: nothing had to go.\n" } else { "${size(gone)} gone.\n" })
 }
