@@ -3,11 +3,12 @@ namespace prebuilt.tidy
 
 /// Gigabytes that a store may take on its disk.
 const MOST: u64 = 30
-const EVERY: i64 = 600000000000
+/// One build of a big project keeps a gigabyte a minute.
+const EVERY: i64 = 120000000000
 const HOUR: i64 = 3600000000000
 const MONTH: i64 = 2592000000000000
 
-/// Tidies in the background, when nobody did for ten minutes.
+/// Tidies in the background, when nobody did for two minutes.
 pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
     let stamp = "${s.disk}/tidied"
     let now = std.sys.Clock.wall().ns
