@@ -218,7 +218,13 @@ fn Work.compile(w: Work, report: str) -> (u8, str)
     for a in w.c.argv { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
     if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
     let env = w.h.env.clone()
-    if w.c.out.is_some() { env = env.set("OUT_DIR", w.h.p.shared) ?? w.h.env.clone() }
+    if !w.h.p.shared.is_empty() {
+        for e in w.h.env.entries_bytes() {
+            let was = std.text.from_utf8_lossy(e.value)
+            // a build script may have made more variables with its folder in them than cargo's OUT_DIR
+            if was.contains(w.h.p.out) { env = env.clone().set(std.text.from_utf8_lossy(e.key), prebuilt.call.swap(was, w.h.p.out, w.h.p.shared)) ?? env }
+        }
+    }
     let ends = prebuilt.os.Pair { read: -1, write: -1 }
     let _ = prebuilt.os.Sys.pipe(mut ends)?
     let pid = prebuilt.os.Sys.fork()?
@@ -445,19 +451,24 @@ fn plain(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.ProcSys, std
     127
 }
 
-/// What a build script made, at the place that is the same for every checkout with the same content.
+/// What a build script made, at the place that is the same for every checkout with the same content. A generated source may
+/// say where it is: there it says the shared place.
 fn share_out(s: prebuilt.store.Store, k: prebuilt.store.Known, out: str) -> str
     needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let b = std.bytes.Bytes.new()
-    let files: Vec<(str, u32)> = []
+    let files: Vec<(str, u32, Option<str>)> = []
     for e in std.fs_ops.walk_dir(out)? {
         let rel = if e.path.starts_with("$out/") { e.path[out.len() + 1..e.path.len()].clone() } else { e.path.clone() }
         if e.is_dir { b.push_str("D $rel\n"); continue }
         let st = prebuilt.store.stat("$out/$rel")?
-        let .Some(h) = k.hash("$out/$rel") else { fail std.os.Errno { code: 5 } }
         let mode = (st.mode & 0x1ff).to_u32()
+        let own = own_text("$out/$rel", out)
+        let h = match own {
+            .Some(t) => std.hash.blake3(prebuilt.call.swap(t, out, "\u{1}o")),
+            .None => { let .Some(h) = k.hash("$out/$rel") else { fail std.os.Errno { code: 5 } }; h }
+        }
         b.push_str("F $rel ${prebuilt.store.hex(h)} ${mode.to_u64()}\n")
-        files.push((rel, mode))
+        files.push((rel, mode, own))
     }
     let to = "${s.home}/out/${prebuilt.store.hex(std.hash.blake3(b))[0..32]}"
     if prebuilt.store.exists(to) { prebuilt.store.touch(to); return to }
@@ -465,13 +476,26 @@ fn share_out(s: prebuilt.store.Store, k: prebuilt.store.Known, out: str) -> str
     std.sys.Fs.make_dir_all(t)?
     errdefer remove(t)
     for e in std.fs_ops.walk_dir(out)? { if e.is_dir && e.path.starts_with("$out/") { std.sys.Fs.make_dir_all("$t/${e.path[out.len() + 1..e.path.len()]}")? } }
-    for f in files { prebuilt.store.clone_file("$out/${f.0}", "$t/${f.0}", f.1)? }
+    for f in files {
+        match f.2 {
+            .Some(text) => prebuilt.store.put("$t/${f.0}", prebuilt.call.swap(text, out, to))?,
+            .None => prebuilt.store.clone_file("$out/${f.0}", "$t/${f.0}", f.1)?,
+        }
+    }
     try { std.sys.Fs.rename(t, to)? } catch { std.sys.IoError { path, kind } => {
         // another call was first with the same content
         remove(t)
         if !prebuilt.store.exists(to) { fail std.sys.IoError { path, kind } }
     } }
     to
+}
+
+/// The text of a file that says `dir`, or none when it doesn't or isn't a text.
+fn own_text(path: str, dir: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let map = try { std.os.mmap_ro(path)? } catch { _ => return .None }
+    defer { std.ReadMap.close(move map) ?? () }
+    if !within(map.view_of(), dir) { return .None }
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
 }
 
 pub bundle All = { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.ProcSys, std.os.Libc, prebuilt.os.Sys }

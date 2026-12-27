@@ -285,7 +285,7 @@ test "what a build script makes counts, and its folder can be opened as the prog
         let w = World.new(t.path())?
         for n in ["one", "two", "three"] {
             w.tree(n, "include!(concat!(env!(\"OUT_DIR\"), \"/made.rs\"));\npub fn say() -> String { format!(\"{MADE} {}\", std::fs::read_to_string(concat!(env!(\"OUT_DIR\"), \"/data\")).unwrap()) }\n", "")?
-            w.write("$n/lib/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=seed\"); let o = std::env::var(\"OUT_DIR\").unwrap(); let s = std::fs::read_to_string(\"seed\").unwrap(); std::fs::write(format!(\"{o}/made.rs\"), format!(\"const MADE: u32 = {s};\")).unwrap(); std::fs::write(format!(\"{o}/data\"), format!(\"d{s}\")).unwrap(); }\n")?
+            w.write("$n/lib/build.rs", "fn main() { println!(\"cargo:rerun-if-changed=seed\"); let o = std::env::var(\"OUT_DIR\").unwrap(); let s = std::fs::read_to_string(\"seed\").unwrap(); std::fs::write(format!(\"{o}/made.rs\"), format!(\"include!(\\\"{o}/inner.rs\\\");\")).unwrap(); std::fs::write(format!(\"{o}/inner.rs\"), format!(\"const MADE: u32 = {s} + ALSO.len() as u32 - 1; const ALSO: &str = include_str!(concat!(env!(\\\"ALSO\\\"), \\\"/one\\\"));\")).unwrap(); std::fs::write(format!(\"{o}/one\"), \"1\").unwrap(); println!(\"cargo:rustc-env=ALSO={o}\"); std::fs::write(format!(\"{o}/data\"), format!(\"d{s}\")).unwrap(); }\n")?
             w.write("$n/lib/seed", if n == "two" { "2" } else { "1" })?
         }
         assert w.run("one")? == "1 d1"
