@@ -14,6 +14,8 @@ Put this in `~/.cargo/config.toml`, or in a project's `.cargo/config.toml`:
 rustc-wrapper = "/path/to/prebuilt"
 ```
 
+Empty the `target` folders you already have, once: a crate that was compiled without Prebuilt has its checkout's path in it, and so everything on top of it would be of use to that checkout alone.
+
 Then build as always. The next worktree, on any branch and in any folder, takes what is already compiled.
 
 ## What it does
