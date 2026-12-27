@@ -13,7 +13,7 @@ pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
     let now = std.sys.Clock.wall().ns
     let last = try { std.sys.Fs.stat(stamp)?.modified.ns } catch { _ => 0 }
     if now - last < EVERY { return }
-    try { std.sys.write_text(stamp, "")? } catch { _ => return }
+    try { prebuilt.store.put(stamp, "")? } catch { _ => return }
     if !(prebuilt.os.alone([]) ?? false) { return }
     let _ = tidy(s, limit(std.sys.Env.snapshot())) ?? 0
     prebuilt.os.Sys.leave(0)
@@ -26,7 +26,7 @@ pub fn limit(env: std.sys.EnvMap) -> u64 {
 struct Thing { used: i64, path: str, hashes: Vec<str>, own: u64, tree: bool }
 
 /// The bytes that a folder's files take.
-fn weigh(dir: str) -> u64 needs { std.sys.Fs } {
+pub fn weigh(dir: str) -> u64 needs { std.sys.Fs } {
     let n: u64 = 0
     for e in try { std.fs_ops.walk_dir(dir)? } catch { _ => return 0 } {
         if !e.is_dir { n = n + (try { std.sys.Fs.stat(e.path)?.len } catch { _ => 0 }) }

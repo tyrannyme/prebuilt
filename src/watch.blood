@@ -236,6 +236,9 @@ fn follow(main: i32, mut seen: Seen) -> u8
 pub struct Where {
     /// The folder that is mounted at `at`, or none when it runs where it was called.
     root: Option<str>
+    /// The build folder, and where that is mounted.
+    target: str
+    to: str
     at: str
     cwd: str
 }
@@ -260,6 +263,7 @@ fn settle(w: Where) needs { std.os.Libc, prebuilt.os.Sys } fails { std.os.Errno 
         // MS_REC and MS_PRIVATE, then MS_BIND and MS_REC
         let _ = prebuilt.os.Sys.mount(c("none"), c("/"), c("none"), 0x44000, 0)?
         let _ = prebuilt.os.Sys.mount(c(root), c(w.at), c("none"), 0x5000, 0)?
+        if w.to != w.target { let _ = prebuilt.os.Sys.mount(c(w.target), c(w.to), c("none"), 0x5000, 0)? }
     }
     let _ = prebuilt.os.Sys.chdir(c(w.cwd))?
 }

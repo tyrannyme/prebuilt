@@ -2,7 +2,7 @@
 namespace prebuilt.log
 
 /// Writes a line. The two files hold the last some ten thousand calls.
-pub fn write(home: str, tree: str, what: str, how: str, why: str, spent: u64, took: u64)
+pub fn write(home: str, tree: str, what: str, how: str, why: str, news: str, spent: u64, took: u64)
     needs { std.sys.Fs, std.os.Libc, prebuilt.os.Sys, std.sys.Clock } {
     let path = "$home/log"
     let full = try { std.sys.Fs.stat(path)?.len > 1500000 } catch { _ => false }
@@ -11,11 +11,15 @@ pub fn write(home: str, tree: str, what: str, how: str, why: str, spent: u64, to
     let fd = std.os.Libc.open(path, 0x80441, 0x180u32) ?? -1
     if fd < 0 { return }
     let at = std.sys.Clock.wall().ns / 1000000000
-    let _ = std.os.Libc.write(fd, "$at\t$how\t$spent\t$took\t$what\t$tree\t${why.replace("\n", " ").replace("\t", " ")}\n") ?? 0
+    let _ = std.os.Libc.write(fd, "$at\t$how\t$spent\t$took\t$what\t$tree\t${flat(why)}\t${flat(news)}\n") ?? 0
     let _ = prebuilt.os.Sys.close(fd)
 }
 
-pub struct Row { at: i64, how: str, spent: u64, took: u64, what: str, tree: str, why: str }
+fn flat(s: str) -> str { s.replace("\n", " ").replace("\t", " ") }
+
+/// A call: how it went, how long it took cargo and the compiler, why its result wasn't kept, and what was different from
+/// the last compile that was asked the same.
+pub struct Row { at: i64, how: str, spent: u64, took: u64, what: str, tree: str, why: str, news: str }
 
 /// What the log says, oldest first.
 pub fn read(home: str) -> Vec<Row> needs { std.sys.Fs } {
@@ -24,10 +28,10 @@ pub fn read(home: str) -> Vec<Row> needs { std.sys.Fs } {
         let text = try { std.sys.Fs.read_text("$home/$name")? } catch { _ => continue }
         for l in text.lines() {
             let f = l.split("\t")
-            if f.len() != 7 { continue }
+            if f.len() != 8 { continue }
             out.push(Row {
                 at: std.num.parse_i64(f[0]) ?? 0, how: f[1].clone(), spent: std.num.parse_u64(f[2]) ?? 0
-                took: std.num.parse_u64(f[3]) ?? 0, what: f[4].clone(), tree: f[5].clone(), why: f[6].clone()
+                took: std.num.parse_u64(f[3]) ?? 0, what: f[4].clone(), tree: f[5].clone(), why: f[6].clone(), news: f[7].clone()
             })
         }
     }

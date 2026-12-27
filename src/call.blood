@@ -45,6 +45,9 @@ fn tagged(dir: str) -> str needs { std.sys.Fs } {
     dir.clone()
 }
 
+/// The arguments without the width of somebody's terminal, which only breaks the lines of a warning.
+fn plain(argv: Vec<str>) -> Vec<str> { [a.clone() for a in argv if !a.starts_with("--diagnostic-width=")] }
+
 /// Reads a call.
 pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.sys.Fs } fails { Not } {
     let .Some(crate_name) = value(argv, "--crate-name") else { fail Not.Asks }
@@ -58,6 +61,8 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.s
     for i in 1..argv.len() {
         let a = argv[i]
         if a == "-" || a.starts_with("@") || a == "-o" { fail Not.Shape { why: "an argument of a kind cargo doesn't use" } }
+        // another wrapper's way to say a folder, that only its own process can follow
+        if a.contains("/proc/self/") { fail Not.Shape { why: "a folder by a number of an open file" } }
         if a.starts_with("--print") { fail Not.Asks }
         if a.ends_with(".rs") && !a.starts_with("-") && source.is_empty() { source = a.clone() }
         if a.starts_with("incremental=") { states = .Some(a[12..a.len()].clone()) }
@@ -70,15 +75,14 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.s
     if source.is_empty() { fail Not.Asks }
     let tests = argv.contains("--test")
     let links = tests || kinds.contains("bin") || kinds.contains("proc-macro") || kinds.contains("dylib") || kinds.contains("staticlib")
-    let homes = env.get("CARGO_HOME") ?? "${env.get("HOME") ?? "/"}/.cargo"
-    let outside = cwd.starts_with("$homes/registry/") || cwd.starts_with("$homes/git/")
     let target = tagged(out_dir)
     for p in [cwd.clone(), target.clone()] {
         for b in std.bytes.of_str(p) { if b <= ' ' || b == '\\' || b == '"' || b >= 127u8 { fail Not.Shape { why: "a folder with a space or a sign in its name" } } }
     }
     Call {
-        argv: argv.clone(), crate_name, source, out_dir, states, cwd: cwd.clone()
-        root: if outside { .None } else { .Some(cwd.clone()) }
+        argv: plain(argv), crate_name, source, out_dir, states, cwd: cwd.clone()
+        // cargo names a source from the workspace on, or by its whole path when the crate isn't of the workspace
+        root: if source.starts_with("/") { .None } else { .Some(cwd.clone()) }
         target, out: env.get("OUT_DIR"), links, tests
     }
 }
@@ -89,6 +93,9 @@ pub struct Places {
     target: str
     /// Where the checkout is while the compiler runs.
     at: str
+    /// Where the build folder is while it runs. Rustc throws its state away when it is told of another folder than the last
+    /// time, so this is one name for all of them.
+    to: str
     /// The build script's folder, and the place that all checkouts share for the same content.
     out: str
     shared: str
@@ -121,7 +128,7 @@ pub fn Places.common(p: Places, s: str) -> str {
     let t = swap(s, p.shared, "\u{1}o")
     t = swap(t, p.out, "\u{1}o")
     // the target may be in the checkout, under its real name or the one it has for the compiler
-    if p.root is .Some(root) { t = swap(t, p.at, root) }
+    if p.root is .Some(root) { t = swap(swap(t, p.to, p.target), p.at, root) }
     t = swap(t, p.target, "\u{1}t")
     if p.root is .Some(root) { t = swap(t, root, "\u{1}w") }
     t
@@ -138,13 +145,13 @@ pub fn Places.here(p: Places, s: str) -> str {
 
 /// A path of the compiler's as anyone can open it: what a build script made stays where all share it.
 pub fn Places.open(p: Places, s: str) -> str {
-    if p.root is .Some(root) { swap(s, p.at, root) } else { s.clone() }
+    if p.root is .Some(root) { swap(swap(s, p.to, p.target), p.at, root) } else { s.clone() }
 }
 
 /// What the compiler writes, with the names that cargo knows.
 pub fn Places.told(p: Places, s: str) -> str {
     let t = swap(s, p.shared, p.out)
-    if p.root is .Some(root) { t = swap(t, p.at, root) }
+    if p.root is .Some(root) { t = swap(swap(t, p.to, p.target), p.at, root) }
     t
 }
 
@@ -181,3 +188,6 @@ pub fn idle(name: str) -> bool {
 pub fn counts(name: str) -> bool {
     !idle(name) && (name.starts_with("CARGO_") || name.starts_with("RUSTC_") || name == "SOURCE_DATE_EPOCH" || name == "CLIPPY_CONF_DIR")
 }
+
+/// A common path as a person reads it: from the checkout on.
+pub fn short(s: str) -> str { s.replace("\u{1}w/", "").replace("\u{1}t", "target").replace("\u{1}o", "OUT_DIR").replace("\u{1}w", "the checkout") }

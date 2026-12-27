@@ -99,7 +99,7 @@ use proc_macro::TokenStream;
 #[proc_macro] pub fn slow(_: TokenStream) -> TokenStream {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     let text = std::fs::read_to_string(format!("{dir}/secret.txt")).unwrap();
-    std::fs::write("/tmp/prebuilt-slow", "x").unwrap();
+    std::fs::write(std::path::Path::new(&dir).parent().unwrap().parent().unwrap().join("slow"), "x").unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1500));
     format!("{:?}", text.trim()).parse().unwrap()
 }
@@ -123,6 +123,49 @@ test "the same sources in another folder are not compiled twice" {
         w.write("deep/er/two/lib/src/lib.rs", say("41 + 1"))?
         assert w.run("deep/er/two")? == "42"
         assert w.took("deep/er/two", "lib")
+    }
+}
+
+test "a crate from a registry is not compiled again for another folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.write(".cargo/config.toml", "[source.crates-io]\nreplace-with = \"near\"\n[source.near]\ndirectory = \"${w.dir}/near\"\n")?
+        for d in [("low", "", "pub fn low() -> u32 { 4 }"), ("high", "low = \"1\"", "pub fn high() -> u32 { low::low() + 1 }")] {
+            w.write("near/${d.0}/Cargo.toml", "[package]\nname = \"${d.0}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n[dependencies]\n${d.1}\n")?
+            w.write("near/${d.0}/.cargo-checksum.json", "{\"files\":{},\"package\":null}")?
+            w.write("near/${d.0}/src/lib.rs", "${d.2}\n")?
+        }
+        for n in ["one", "some/where/two"] {
+            w.tree(n, say("high::high()"), "")?
+            w.write("$n/lib/Cargo.toml", "[package]\nname = \"lib\"\nedition = \"2024\"\n[dependencies]\nhigh = \"1\"\n")?
+            assert w.run(n)? == "5"
+            let _ = w.how(n, "app")
+        }
+        // low, high, lib and app, for each of them
+        let hows = [r.how.clone() for r in prebuilt.log.read("${w.dir}/home")]
+        assert std.text.join(hows, " ") == "made made made made hit hit hit hit"
+    }
+}
+
+test "an edit in a new checkout begins from another's state, and rustc uses it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for n in ["one", "far/off/two"] {
+            w.tree(n, "pub mod a { pub fn a(x: u32) -> u32 { x + 1 } }\npub mod b { pub fn b(x: u32) -> u32 { x + 2 } }\n${say("a::a(1) + b::b(1) + mac::slow!().len() as u32")}", READS)?
+            w.write("$n/lib/secret.txt", "s")?
+            assert w.run(n)? == "6"
+        }
+        assert w.took("far/off/two", "lib")
+        w.write("far/off/two/lib/src/lib.rs", "pub mod a { pub fn a(x: u32) -> u32 { x + 1 } }\npub mod b { pub fn b(x: u32) -> u32 { x + 3 } }\n${say("a::a(1) + b::b(1) + mac::slow!().len() as u32")}")?
+        assert w.run("far/off/two")? == "7"
+        assert w.how("far/off/two", "lib").starts_with("lent")
+        // the macro wrote `slow` as rustc ran: an object from before that is one that rustc took from the state
+        let old = sh("${w.dir}/far/off", "find two/target/debug/incremental/lib-* -name '*.o' ! -newer slow | wc -l")?.stdout.trim()
+        assert (std.num.parse_u64(old) ?? 0) > 0
     }
 }
 
@@ -310,7 +353,7 @@ test "a source that changes under the compiler is nobody's result" {
         defer std.r#test.TempDir.close_quiet(move t)
         let w = World.new(t.path())?
         for n in ["one", "two"] { w.tree(n, say("mac::slow!()"), READS)?; w.write("$n/lib/secret.txt", "before")? }
-        let _ = sh("${w.dir}/one", "rm -f /tmp/prebuilt-slow; (while [ ! -e /tmp/prebuilt-slow ]; do sleep 0.05; done; echo after > lib/secret.txt) & export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; cargo build -q; wait")?
+        let _ = sh("${w.dir}/one", "(while [ ! -e ../slow ]; do sleep 0.05; done; echo after > lib/secret.txt) & export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; cargo build -q; wait")?
         assert w.how("one", "lib").contains("lib/secret.txt changed meanwhile")
         w.write("two/lib/secret.txt", "after")?
         assert w.run("two")? == "after"
@@ -370,7 +413,8 @@ test "a compile that is killed leaves nothing wrong behind" {
         defer std.r#test.TempDir.close_quiet(move t)
         let w = World.new(t.path())?
         for n in ["one", "two"] { w.tree(n, say("mac::slow!()"), READS)?; w.write("$n/lib/secret.txt", "s")? }
-        let _ = sh("${w.dir}/one", "rm -f /tmp/prebuilt-slow; export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; setsid cargo build -q & for i in $$(seq 200); do [ -e /tmp/prebuilt-slow ] && break; sleep 0.05; done; for p in $$(ls /proc | grep -E '^[0-9]+$$'); do [ \"$$(readlink /proc/$$p/exe)\" = ${w.bin} ] && [ \"$$(readlink /proc/$$p/cwd)\" = ${w.dir}/one ] && kill -9 $$p; done; wait")?
+        let _ = sh("${w.dir}/one", "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; setsid cargo build -q & for i in $$(seq 200); do [ -e ../slow ] && break; sleep 0.05; done; for p in /proc/[0-9]*; do [ $$p/exe -ef ${w.bin} ] && [ $$p/cwd -ef ${w.dir}/one ] && kill -9 $${p#/proc/} && touch ../killed; done; wait")?
+        assert prebuilt.store.exists("${w.dir}/killed")
         assert w.run("two")? == "s"
         assert w.run("one")? == "s"
     }

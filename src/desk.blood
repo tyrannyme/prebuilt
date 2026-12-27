@@ -1,0 +1,156 @@
+/// What a person can ask of the program: what it did, why something was compiled, and whether the store is sound.
+namespace prebuilt.desk
+
+const HELP: str = """
+prebuilt         what was taken from the store, and what the store holds
+prebuilt why     what was compiled in this folder lately, and what was different
+prebuilt why X   the same for the crate X, wherever it was compiled
+prebuilt check   reads the whole store, and throws out what isn't as it was kept
+prebuilt tidy    makes the store fit its size now; it does so by itself, too
+prebuilt clean   empties the store
+
+To use it, put this in ~/.cargo/config.toml or a project's .cargo/config.toml:
+
+    [build]
+    rustc-wrapper = "prebuilt"
+
+PREBUILT=off       compiles as if it weren't there
+PREBUILT_GB=30     how much the store may hold on each disk
+PREBUILT_HOME      where the notes are, ~/.cache/prebuilt
+PREBUILT_VIA       a program to start each compile through, such as a queue
+"""
+
+struct Ink { on: bool }
+
+fn Ink.of(env: std.sys.EnvMap) -> Ink needs { std.sys.Fs } {
+    let out = std.sys.Fs.read_link("/proc/self/fd/1") ?? ""
+    Ink { on: (out.starts_with("/dev/pts/") || out.starts_with("/dev/tty")) && (env.get("NO_COLOR") ?? "").is_empty() }
+}
+
+fn Ink.with(i: Ink, code: str, s: str) -> str { if i.on { "\u{1b}[${code}m$s\u{1b}[0m" } else { s.clone() } }
+fn Ink.faint(i: Ink, s: str) -> str { i.with("2", s) }
+fn Ink.strong(i: Ink, s: str) -> str { i.with("1", s) }
+fn Ink.good(i: Ink, s: str) -> str { i.with("32", s) }
+
+fn wide(s: str, n: u64) -> str { if s.len() >= n { s.clone() } else { "$s${std.text.repeat(" ", n - s.len())}" } }
+fn right(s: str, n: u64) -> str { if s.len() >= n { s.clone() } else { "${std.text.repeat(" ", n - s.len())}$s" } }
+
+/// Milliseconds as a person says them.
+pub fn time(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 10 { return "$s.${ms % 1000 / 100} s" }
+    if s < 60 { return "$s s" }
+    if s < 3600 { return "${s / 60} min ${s % 60} s" }
+    "${s / 3600} h ${s % 3600 / 60} min"
+}
+
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000000 { return "${bytes / 1000} kB" }
+    if bytes < 1000000000 { return "${bytes / 1000000} MB" }
+    "${bytes / 1000000000}.${bytes % 1000000000 / 100000000} GB"
+}
+
+pub fn count(n: u64) -> str { if n < 1000 { "$n" } else { "${count(n / 1000)},${right("${n % 1000}", 3).replace(" ", "0")}" } }
+
+fn print(s: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(s)? } catch { _ => () } }
+
+pub fn run(args: Vec<str>) -> u8 needs { prebuilt.wrap.All } {
+    let env = std.sys.Env.snapshot()
+    let home = prebuilt.wrap.home(env)
+    let ink = Ink.of(env)
+    let what = if args.len() == 0 { "" } else { args[0].clone() }
+    match what {
+        "" => status(home, env, ink),
+        "why" => why(home, if args.len() > 1 { args[1].clone() } else { "" }, ink),
+        "check" => return check(home, ink),
+        "tidy" => clean(home, prebuilt.tidy.limit(env)),
+        "clean" => clean(home, 0),
+        "help" | "--help" | "-h" => print(HELP),
+        _ => { print("prebuilt has no `$what`.\n$HELP"); return 2 }
+    }
+    0
+}
+
+/// The folders of the store, one on each disk.
+fn disks(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if prebuilt.store.exists("$home/files") { out.push(home.clone()) }
+    for l in (std.sys.Fs.read_text("$home/disks") ?? "").lines() { if prebuilt.store.exists("$l/files") { out.push(l.clone()) } }
+    out
+}
+
+fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } {
+    let rows = prebuilt.log.read(home)
+    if rows.len() == 0 { print("Nothing has been compiled through prebuilt yet. `prebuilt help` says how.\n"); return }
+    let now = std.sys.Clock.wall().ns / 1000000000
+    print("\n")
+    for span in [("last 24 hours", 86400i64), ("last 7 days", 604800i64)] {
+        let (taken, made, saved, spent) = (0u64, 0u64, 0u64, 0u64)
+        for r in rows {
+            if now - r.at > span.1 { continue }
+            match r.how {
+                "hit" | "wait" => { taken = taken + 1; if r.took > r.spent { saved = saved + r.took - r.spent } }
+                "made" | "lent" => { made = made + 1; spent = spent + r.took }
+                _ => ()
+            }
+        }
+        let all = if taken + made == 0 { 1u64 } else { taken + made }
+        let bar = taken * 20 / all
+        print("  ${ink.faint(wide(span.0, 15))}${ink.good(std.text.repeat("█", bar))}${ink.faint(std.text.repeat("░", 20 - bar))}  ${ink.strong(right("${taken * 100 / all} %", 5))} taken   ${ink.strong(time(saved))} of compiling saved, ${time(spent)} done\n")
+        print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(taken)} taken, ${count(made)} compiled")}\n")
+    }
+    print("\n")
+    let most = prebuilt.tidy.limit(env)
+    for d in disks(home) {
+        print("  ${ink.faint(wide("store", 15))}$d  ${ink.strong(size(prebuilt.tidy.weigh("$d/files") + prebuilt.tidy.weigh("$d/states")))} ${ink.faint("of ${size(most)}")}\n")
+    }
+    print("\n")
+}
+
+/// The compiles of this folder or of one crate, the last ones last.
+fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
+    let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let found: Vec<prebuilt.log.Row> = []
+    for r in prebuilt.log.read(home) {
+        if r.how == "hit" || r.how == "wait" { continue }
+        let mine = if what.is_empty() { cwd == r.tree || cwd.starts_with("${r.tree}/") } else { r.what == what || r.what == "$what (test)" }
+        if mine { found.push(r.clone()) }
+    }
+    if found.len() == 0 { print("Nothing was compiled ${if what.is_empty() { "in this folder" } else { "by that name" }}: it all came from the store, or it wasn't built.\n"); return }
+    let from = if found.len() > 15 { found.len() - 15 } else { 0 }
+    for r in found[from..found.len()] {
+        let reason = if !r.news.is_empty() { r.news.clone() } else { "nothing like it was kept" }
+        if r.how == "failed" { reason = "it failed" }
+        print("  ${ink.strong(wide(r.what, 24))} ${right(time(r.took), 12)}  $reason\n")
+        if !what.is_empty() { print("  ${ink.faint("${std.text.repeat(" ", 39)}in ${r.tree}")}\n") }
+        if r.how == "lent" { print("  ${ink.faint("${std.text.repeat(" ", 39)}began from another checkout's state")}\n") }
+        if !r.why.is_empty() && r.how != "failed" { print("  ${ink.faint("${std.text.repeat(" ", 39)}not kept: ${r.why}")}\n") }
+    }
+}
+
+/// Reads every file of the store. One that isn't what its name says goes, and is compiled again when it is next wanted.
+fn check(home: str, ink: Ink) -> u8 needs { prebuilt.wrap.All } {
+    let (files, bytes, bad) = (0u64, 0u64, 0u64)
+    for d in disks(home) {
+        for e in try { std.fs_ops.walk_dir("$d/files")? } catch { _ => continue } {
+            if e.is_dir || e.path.ends_with("~") { continue }
+            files = files + 1
+            bytes = bytes + (try { std.sys.Fs.stat(e.path)?.len } catch { _ => 0 })
+            let name = std.path.file_name(e.path) ?? ""
+            if prebuilt.store.read_hash(e.path) is .Some(h) { if prebuilt.store.hex(h) == name { continue } }
+            bad = bad + 1
+            std.sys.Fs.remove(e.path) ?? ()
+        }
+    }
+    if bad == 0 { print("${ink.good("sound")}  ${count(files)} files, ${size(bytes)}, all as they were kept\n"); return 0 }
+    print("${ink.strong("${count(bad)} of ${count(files)} files weren't as they were kept.")} They are gone, and get compiled again when they are wanted.\n")
+    1
+}
+
+fn clean(home: str, most: u64) needs { prebuilt.wrap.All } {
+    let gone: u64 = 0
+    for d in disks(home) {
+        gone = gone + (prebuilt.tidy.tidy(prebuilt.store.Store { home: home.clone(), disk: d.clone(), others: [] }, most) ?? 0)
+    }
+    print(if gone == 0 { "It fits: nothing had to go.\n" } else { "${size(gone)} gone.\n" })
+}

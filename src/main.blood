@@ -7,6 +7,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         if args.len() > 5 && args[0] == ":watch" { return prebuilt.wrap.watch(args) }
         // cargo names the compiler first
         if args.len() > 0 && args[0].contains("/") || args.len() > 1 && args[0] == "rustc" { return prebuilt.wrap.run(args) }
-        0
+        prebuilt.desk.run(args)
     }
 }

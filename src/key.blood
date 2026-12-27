@@ -6,7 +6,7 @@
 namespace prebuilt.key
 
 /// Counts in every key, so that another way of making results never meets the old ones.
-const VERSION: str = "prebuilt 1"
+const VERSION: str = "prebuilt 2"
 
 /// The first key: the compiler, what it was asked, and the variables that are cargo's and rustc's.
 pub fn asked(c: prebuilt.call.Call, p: prebuilt.call.Places, env: std.sys.EnvMap) -> str {
@@ -14,7 +14,8 @@ pub fn asked(c: prebuilt.call.Call, p: prebuilt.call.Places, env: std.sys.EnvMap
     b.push_str(VERSION)
     for a in c.argv {
         b.push_byte(0u8)
-        b.push_str(p.common(a))
+        // that there is a state changes what is made, and where it is doesn't
+        b.push_str(if a.starts_with("incremental=") { "incremental" } else { p.common(a) })
     }
     b.push_str("\0\0")
     b.push_str(p.common(c.cwd))
@@ -119,16 +120,16 @@ pub fn changed(h: Here, lines: Vec<str>, answers: Vec<str>, start: i64) -> Optio
     for i in 0..lines.len() {
         let l = lines[i]
         let kind = l.byte(0)
-        if kind == 'A' && answers[i] != "-" || kind == 'S' && answers[i] == "-" { return .Some("${l[2..l.len()]} came or went meanwhile") }
+        if kind == 'A' && answers[i] != "-" || kind == 'S' && answers[i] == "-" { return .Some("${prebuilt.call.short(l[2..l.len()].clone())} came or went meanwhile") }
         if kind != 'R' && kind != 'X' && kind != 'D' { continue }
-        if answers[i] == "-" { return .Some("${l[2..l.len()]} can't be read") }
+        if answers[i] == "-" { return .Some("${prebuilt.call.short(l[2..l.len()].clone())} can't be read") }
         let real = h.p.here(l[2..l.len()].clone().replace("\u{1}o", h.p.shared))
-        let st = try { prebuilt.store.stat(real)? } catch { _ => return .Some("${l[2..l.len()]} went away meanwhile") }
+        let st = try { prebuilt.store.stat(real)? } catch { _ => return .Some("${prebuilt.call.short(l[2..l.len()].clone())} went away meanwhile") }
         let built = inside(real, h.p.target) || !h.p.shared.is_empty() && inside(real, h.p.shared)
         // the disk's clock lags by a tick, so a source needs to be older than that. What cargo built is written once, but
         // as other compiles go on, cargo links it to a second name and may set its time to when its own compile began
         let last = if built { st.modified.ns } else { st.changed.ns + 20000000 }
-        if last >= start { return .Some("${l[2..l.len()]} changed meanwhile") }
+        if last >= start { return .Some("${prebuilt.call.short(l[2..l.len()].clone())} changed meanwhile") }
     }
     .None
 }
@@ -149,6 +150,8 @@ pub fn questions(
             if path.contains(std.path.parent(s.1) ?? "/") && which(name, h.env) == s.1 { programs.push(name) }
         }
     }
+    let read: Map<str, bool> = Map.new<str, bool>()
+    for s in seen { if s.0 == 'R' && s.1.ends_with(".rmeta") { read.insert(s.1.clone(), true) } }
     let macros = false
     let states = match c.states { .Some(d) => d.clone(), .None => "\u{2}" }
     for s in seen {
@@ -158,7 +161,7 @@ pub fn questions(
         if inside(real, states) { continue }
         let mine = inside(real, c.out_dir)
         if s.0 == 'W' {
-            let ours = match c.root { .Some(r) => inside(real, r), .None => false }
+            let ours = inside(real, c.cwd)
             if mine || !ours && (s.1.starts_with("$temp/") || s.1.starts_with("/tmp/")) { continue }
             return .Never { why: "it wrote ${s.1}" }
         }
@@ -166,7 +169,10 @@ pub fn questions(
         if real == c.out_dir || s.1 == temp || s.1 == "/tmp" { continue }
         // the build folder's lists change all the time, and what counts in them is opened
         if s.0 == 'D' && inside(real, h.p.target) { continue }
-        if s.0 == 'S' && real == h.p.target { continue }
+        // the folders above the build folder are there because it is
+        if s.0 == 'S' && inside(h.p.target, real) { continue }
+        // a crate is read from its .rmeta. The .rlib beside it counts once it is opened, and may come later
+        if s.0 == 'S' && real.ends_with(".rlib") && inside(real, h.p.target) && read.contains("${s.1[0..s.1.len() - 5]}.rmeta") { continue }
         if s.0 == 'A' || s.0 == 'S' {
             let dir = std.path.parent(s.1) ?? "/"
             let name = s.1[(s.1.rfind("/") ?? 0) + 1..s.1.len()]

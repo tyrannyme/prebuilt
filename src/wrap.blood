@@ -212,8 +212,10 @@ fn Work.compile(w: Work, report: str) -> (u8, str)
     argv.push(":watch")
     argv.push(report.clone())
     argv.push(match w.c.root { .Some(r) => r.clone(), .None => "-" })
+    argv.push(w.c.target.clone())
     argv.push(if w.c.root.is_some() { w.h.p.at.clone() } else { w.c.cwd.clone() })
-    for a in w.c.argv { argv.push(a.clone()) }
+    argv.push(w.h.p.to.clone())
+    for a in w.c.argv { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
     if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
     let env = w.h.env.clone()
     if w.c.out.is_some() { env = env.set("OUT_DIR", w.h.p.shared) ?? w.h.env.clone() }
@@ -423,7 +425,7 @@ fn Work.lend_state(w: Work) -> bool needs { prebuilt.store.Disk, std.sys.Clock }
     try {
         clone_all("$all/$n/$last", "$t/$last")?
         // rustc wants the lock of a session beside it: its name without the last part
-        std.sys.write_text("$t/${last[0..last.rfind("-") ?? last.len()]}.lock", "")?
+        prebuilt.store.put("$t/${last[0..last.rfind("-") ?? last.len()]}.lock", "")?
         std.sys.Fs.rename(t, "$states/$sub")?
         prebuilt.store.touch("$all/$n")
         true
@@ -486,10 +488,10 @@ pub fn run(argv: Vec<str>) -> u8 needs { All } {
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let c = try { prebuilt.call.read(argv, cwd, env)? } catch {
         prebuilt.call.Not.Asks => return plain(argv, env),
-        prebuilt.call.Not.Shape { why } => { prebuilt.log.write(home(env), cwd, "?", "plain", why, 0, 0); return plain(argv, env) },
+        prebuilt.call.Not.Shape { why } => { prebuilt.log.write(home(env), cwd, "?", "plain", why, "", 0, 0); return plain(argv, env) },
     }
     let w = try { ready(c, env)? } catch { _ => {
-        prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", 0, 0)
+        prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", "", 0, 0)
         return plain(argv, env)
     } }
     let code = w.go(begun)
@@ -507,23 +509,26 @@ fn ready(c: prebuilt.call.Call, env: std.sys.EnvMap) -> Work
     let k = prebuilt.store.Known.open(s)
     let out = c.out.clone() ?? ""
     let shared = if out.is_empty() || !prebuilt.store.exists(out) { "" } else { share_out(s, k, out)? }
-    let p = prebuilt.call.Places { root: c.root.clone(), target: c.target.clone(), at: "${s.home}/ws", out, shared }
+    // with split debug info a program names the files beside it, so these need their real names
+    let real = c.root.is_none() || c.argv.contains("split-debuginfo=unpacked")
+    let to = if real { c.target.clone() } else { "${s.home}/to" }
+    let p = prebuilt.call.Places { root: c.root.clone(), target: c.target.clone(), at: "${s.home}/ws", to, out, shared }
     let asked = prebuilt.key.asked(c, p, env)
     Work { c: c.clone(), h: prebuilt.key.Here { k, p, env: env.clone() }, s, asked }
 }
 
 fn since(begun: u64) -> u64 { (std.perf.now_ns() - begun) / 1000000 }
 
-fn Work.log(w: Work, how: str, why: str, spent: u64, took: u64) needs { All } {
+fn Work.log(w: Work, how: str, why: str, news: str, spent: u64, took: u64) needs { All } {
     let what = if w.c.tests { "${w.c.crate_name} (test)" } else { w.c.crate_name.clone() }
-    prebuilt.log.write(w.s.home, w.c.cwd, what, how, why, spent, took)
+    prebuilt.log.write(w.s.home, w.c.cwd, what, how, why, news, spent, took)
 }
 
 /// Takes the stored result, when there is one.
 fn Work.take(w: Work, begun: u64, waited: bool) -> bool needs { All } {
     let .Some(key) = w.lookup() else { return false }
     let .Some(took) = w.give(key) else { return false }
-    w.log(if waited { "wait" } else { "hit" }, "", since(begun), took)
+    w.log(if waited { "wait" } else { "hit" }, "", "", since(begun), took)
     true
 }
 
@@ -546,9 +551,14 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     // cargo goes on with what was made while this is kept: a disk that shares blocks writes them out first
     let child: Option<bool> = if why.is_empty() { prebuilt.os.alone([lock, w.h.k.fd]) } else { .None }
     if child == .Some(false) { return code }
-    if why.is_empty() { why = w.keep_all(end, report, took) }
+    let news = ""
+    if why.is_empty() {
+        let (not, new) = w.keep_all(end, report, took)
+        why = not
+        news = new
+    }
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
-    w.log(if code == 0 || code == REFUSED { how } else { "failed" }, why, spent, took)
+    w.log(if code == 0 || code == REFUSED { how } else { "failed" }, why, news, spent, took)
     release(w.s, guess, lock)
     if child == .Some(true) {
         prebuilt.tidy.now_and_then(w.s)
@@ -557,27 +567,57 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     code
 }
 
-/// Keeps the result, and the incremental state of a compile that was worth one. Says why not, or nothing.
-fn Work.keep_all(w: Work, end: End, report: str, took: u64) -> str needs { All } {
+/// Keeps the result, and the incremental state of a compile that was worth one. Says why not, and what
+/// was new.
+fn Work.keep_all(w: Work, end: End, report: str, took: u64) -> (str, str) needs { All } {
     try {
         match w.keep(end, report, took)? {
-            .No { why } => why,
+            .No { why } => (why, ""),
             .Yes { lines, answers, state } => {
                 if took >= 1000 && !state.is_empty() { try { w.keep_state(state, lines, answers)? } catch { _ => () } }
-                ""
+                ("", w.news(lines, answers))
             }
         }
-    } catch { _ => "it couldn't be kept" }
+    } catch { _ => ("it couldn't be kept", "") }
 }
 
-/// `prebuilt :watch REPORT ROOT CWD COMPILER...`: the compiler's side of a compile.
+/// What is different from the last compile that was asked the same, for whoever wonders why it was compiled.
+fn Work.news(w: Work, lines: Vec<str>, answers: Vec<str>) -> str needs { std.sys.Fs } {
+    let path = "${w.s.home}/sets/${w.asked}/last~"
+    let last: Map<str, str> = Map.new<str, str>()
+    for l in (std.sys.Fs.read_text(path) ?? "").lines() {
+        let at = l.find(" ") ?? 0
+        last.insert(l[at + 1..l.len()].clone(), l[0..at].clone())
+    }
+    let all = ""
+    let first = ""
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        all.push("${answers[i]} ${lines[i]}\n")
+        let was = last.lookup(lines[i])
+        if last.len() == 0 || was == .Some(answers[i].clone()) { continue }
+        n = n + 1
+        let name = prebuilt.call.short(lines[i][2..lines[i].len()].clone())
+        // a file of the checkout says more than one that was built from it
+        if first.is_empty() || lines[i].contains("\u{1}w") && !first.starts_with("checkout ") {
+            first = "${if lines[i].contains("\u{1}w") { "checkout " } else { "" }}$name"
+        }
+    }
+    try { prebuilt.store.put(path, all)? } catch { _ => () }
+    if n == 0 { return "" }
+    "${first.replace("checkout ", "")}${if n > 1 { " and ${n - 1} more" } else { "" }}"
+}
+
+/// `prebuilt :watch REPORT ROOT TARGET CWD TO COMPILER...`: the compiler's side of a compile.
 pub fn watch(args: Vec<str>) -> u8 needs { All } {
     let report = args[1].clone()
     let root: Option<str> = if args[2] == "-" { .None } else { .Some(args[2].clone()) }
-    let argv = args.slice(4, args.len())
+    let argv = args.slice(6, args.len())
     let start = std.sys.Clock.wall().ns
     let (code, seen) = try {
-        prebuilt.watch.run(argv, std.sys.Env.snapshot(), prebuilt.watch.Where { root, at: args[3].clone(), cwd: args[3].clone() })?
+        prebuilt.watch.run(argv, std.sys.Env.snapshot(), prebuilt.watch.Where {
+            root, target: args[3].clone(), at: args[4].clone(), to: args[5].clone(), cwd: args[4].clone()
+        })?
     } catch { _ => return REFUSED }
     let out = "B $start\n"
     seen.paths.for_each { path, did => out.push("${did.letter()} $path\n") }
