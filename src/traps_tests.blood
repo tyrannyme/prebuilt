@@ -667,6 +667,23 @@ test "what lies outside the checkout counts, and what a macro runs there" {
     }
 }
 
+test "a program that a macro found nowhere counts where another PATH has it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let asks = "#[proc_macro] pub fn runs(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", std::process::Command::new(\"no-such-tool\").output().map_or(\"none\".into(), |o| String::from_utf8(o.stdout).unwrap())).parse().unwrap() }\n"
+        for n in ["one", "two", "three"] { w.tree(n, say("mac::runs!()"), asks)? }
+        w.write("tools/no-such-tool", "#!/bin/sh\nprintf found\n")?
+        let _ = sh(w.dir, "chmod +x tools/no-such-tool; mkdir other")?
+        assert w.run("one")? == "none"
+        assert w.run_with("two", "PATH=${w.dir}/tools:$$PATH", "")? == "found"
+        // one more folder without it changes nothing
+        assert w.run_with("three", "PATH=${w.dir}/other:$$PATH", "")? == "none"
+        assert w.took("three", "lib") && w.took("three", "app")
+    }
+}
+
 test "what a build script reads and tells nobody counts, in another checkout and in a clean folder of this one" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

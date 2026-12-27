@@ -42,26 +42,25 @@ test "the store makes do with half when the disk is nearly full" {
     provide { prebuilt.os.Sys } { assert prebuilt.tidy.room("/nowhere", 30) == 30 }
 }
 
-test "the compiler's large states never push out more than half of the results" {
+test "a big thing that saved little goes before the small ones that saved more, also when it is newer" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?
         defer std.r#test.TempDir.close_quiet(move t)
         std.sys.Fs.make_dir_all("${t.path()}/home")?
         let s = prebuilt.store.open("${t.path()}/home", t.path())?
-        let result = fill(s, "result", 100000, 9000)?
-        // both newer than the result, and together more than all there is room for
-        let ages: [(str, i64); 2] = [("older", 200), ("newer", 100)]
-        for (name, age) in ages {
-            let state = "${s.disk}/states/$name/1"
-            std.sys.Fs.make_dir_all(state)?
-            prebuilt.store.put("$state/x", std.text.repeat("x", 90000))?
-            let at = std.sys.Clock.wall().ns - age * 1000000000
-            std.sys.Fs.set_times(state, .At(std.time.Timestamp { ns: at }), .At(std.time.Timestamp { ns: at }))?
-        }
-        let _ = prebuilt.tidy.tidy(s, 240000)?
-        assert s.find(result, 100000).is_some() && prebuilt.store.exists("${s.home}/results/result")
-        assert prebuilt.store.exists("${s.disk}/states/newer/1") && !prebuilt.store.exists("${s.disk}/states/older/1")
+        let library = fill(s, "library", 100000, 9000)?
+        let program = fill(s, "program", 900000, 60)?
+        let _ = prebuilt.tidy.tidy(s, 1000000)?
+        assert s.find(library, 100000).is_some() && prebuilt.store.exists("${s.home}/results/library")
+        assert !prebuilt.store.exists("${s.home}/results/program")
     }
+}
+
+test "what costs most to keep is large, saves little, or is wanted by nobody" {
+    let hour: i64 = 3600000000000
+    assert prebuilt.tidy.cost(0, 1000000, 1000) < prebuilt.tidy.cost(hour, 1000000, 1000)
+    assert prebuilt.tidy.cost(0, 1000000, 9000) < prebuilt.tidy.cost(0, 1000000, 1000)
+    assert prebuilt.tidy.cost(hour, 1000000, 3000) < prebuilt.tidy.cost(0, 100000000, 3000)
 }
 
 test "a folder's name is replaced only where it is the whole name" {

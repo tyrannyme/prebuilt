@@ -155,6 +155,7 @@ pub fn questions(
     let libs = (h.env.get("LD_LIBRARY_PATH") ?? "").split(":")
     let temp = h.env.get("TMPDIR") ?? "/tmp"
     let programs: Vec<str> = []
+    let missed: Vec<str> = []
     for s in seen {
         if s.0 == 'X' {
             let name = s.1[(s.1.rfind("/") ?? 0) + 1..s.1.len()].clone()
@@ -197,6 +198,8 @@ pub fn questions(
             let name = s.1[(s.1.rfind("/") ?? 0) + 1..s.1.len()]
             // the search for a program is asked as a whole, below
             if programs.contains(name) && path.contains(dir) { continue }
+            // who found it nowhere would find it in a folder that only somebody else's PATH has
+            if path.contains(dir) { missed.push(name.clone()) }
             if (libs.contains(dir) || libs.contains(s.1)) && !inside(real, h.p.target) { continue }
         }
         if s.1 == "${std.path.parent(h.p.at) ?? ""}/ear.so" { continue }
@@ -207,6 +210,7 @@ pub fn questions(
         lines.push("${std.text.from_scalar(s.0.to_u32())} ${h.p.common(s.1)}")
     }
     for name in programs { lines.push("P $name") }
+    for name in missed { lines.push("P $name") }
     if programs.len() > 0 { for v in linker_hears() { lines.push("E $v") } }
     for v in vars { lines.push("E $v") }
     for v in asked { if !prebuilt.call.idle(v) { lines.push("E $v") } }

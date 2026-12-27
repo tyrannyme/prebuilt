@@ -468,7 +468,7 @@ pub fn marks(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 /// Keeps the state that a compile left behind, for a checkout that has none.
-fn Work.keep_state(w: Work, sub: str, lines: Vec<str>, answers: Vec<str>)
+fn Work.keep_state(w: Work, sub: str, lines: Vec<str>, answers: Vec<str>, took: u64)
     needs { prebuilt.store.Disk } fails { std.os.Errno, std.sys.IoError } {
     let .Some(states) = w.c.states else { return }
     let .Some(last) = session("$states/$sub") else { return }
@@ -479,7 +479,7 @@ fn Work.keep_state(w: Work, sub: str, lines: Vec<str>, answers: Vec<str>)
     let from = "$sub\n$last\n"
     for i in 0..lines.len() { from.push("${answers[i]} ${lines[i]}\n") }
     prebuilt.store.put("$t/from", from)?
-    prebuilt.store.put("$t/marks", marks("$t/$last")?)?
+    prebuilt.store.put("$t/marks", "took $took\n${marks("$t/$last")?}")?
     std.sys.Fs.rename(t, "$all/${std.perf.now_ns()}")?
     let n: u64 = 0
     for old in newest(all) {
@@ -503,7 +503,7 @@ fn Work.lend_state(w: Work) -> Option<str> needs { prebuilt.store.Disk, std.sys.
         let rows = from.lines()
         if rows.len() < 2 { continue }
         if prebuilt.store.exists("$states/${rows[0]}") { return .None }
-        if (std.sys.Fs.read_text("$all/$n/marks") ?? "") != (marks("$all/$n/${rows[1]}") ?? "-") { remove("$all/$n"); continue }
+        if !(std.sys.Fs.read_text("$all/$n/marks") ?? "").ends_with("\n${marks("$all/$n/${rows[1]}") ?? "-"}") { remove("$all/$n"); continue }
         let alike: u64 = 1
         for r in rows[2..rows.len()] {
             let at = r.find(" ") ?? 0
@@ -863,7 +863,7 @@ fn Work.keep_all(w: Work, end: End, report: str, took: u64, patient: Option<str>
         match w.keep(end, report, took, patient)? {
             .No { why } => (why, ""),
             .Yes { lines, answers, state } => {
-                if took >= HEAVY && !state.is_empty() { try { w.keep_state(state, lines, answers)? } catch { _ => () } }
+                if took >= HEAVY && !state.is_empty() { try { w.keep_state(state, lines, answers, took)? } catch { _ => () } }
                 ("", w.news(lines, answers))
             }
         }
