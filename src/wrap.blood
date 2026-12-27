@@ -100,7 +100,7 @@ fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.
         let to = "${w.c.out_dir}/${m.name}"
         if m.text {
             let .Some(t) = w.s.text(m.hash, m.len) else { return .None }
-            try { prebuilt.store.put(to, w.h.p.here(t))? } catch { _ => return .None }
+            try { prebuilt.store.lay(to, w.h.p.here(t))? } catch { _ => return .None }
         } else {
             if !w.s.give(w.h.k, m, to) { return .None }
         }
@@ -614,22 +614,22 @@ fn Work.news(w: Work, lines: Vec<str>, answers: Vec<str>) -> str needs { std.sys
         last.insert(l[at + 1..l.len()].clone(), l[0..at].clone())
     }
     let all = ""
-    let first = ""
+    // what says most: that the crate holds its checkout's path, then a file of the checkout, then one that was built
+    let best = (0u64, "")
     let n: u64 = 0
     for i in 0..lines.len() {
-        all.push("${answers[i]} ${lines[i]}\n")
-        let was = last.lookup(lines[i])
-        if last.len() == 0 || was == .Some(answers[i].clone()) { continue }
+        let l = lines[i]
+        all.push("${answers[i]} $l\n")
+        if last.len() == 0 || last.lookup(l) == .Some(answers[i].clone()) { continue }
         n = n + 1
-        let name = prebuilt.call.short(lines[i][2..lines[i].len()].clone())
-        // a file of the checkout says more than one that was built from it
-        if first.is_empty() || lines[i].contains("\u{1}w") && !first.starts_with("checkout ") {
-            first = "${if lines[i].contains("\u{1}w") { "checkout " } else { "" }}$name"
+        let (weight, name) = if l == "E CARGO_MANIFEST_DIR" || l == "B place" { (3u64, "its checkout's path, which it has baked in") } else {
+            (if l.contains("\u{1}w") { 2u64 } else { 1u64 }, prebuilt.call.short(l[2..l.len()].clone()))
         }
+        if weight > best.0 { best = (weight, name) }
     }
     try { prebuilt.store.put(path, all)? } catch { _ => () }
     if n == 0 { return "" }
-    "${first.replace("checkout ", "")}${if n > 1 { " and ${n - 1} more" } else { "" }}"
+    "${best.1}${if n > 1 { ", and ${n - 1} more" } else { "" }}"
 }
 
 /// `prebuilt :watch REPORT ROOT TARGET CWD TO COMPILER...`: the compiler's side of a compile.
@@ -637,9 +637,14 @@ pub fn watch(args: Vec<str>) -> u8 needs { All } {
     let report = args[1].clone()
     let root: Option<str> = if args[2] == "-" { .None } else { .Some(args[2].clone()) }
     let argv = args.slice(6, args.len())
+    let env = std.sys.Env.snapshot()
+    if prebuilt.ear.place(home(env)) is .Some(ear) {
+        let others = env.get("LD_PRELOAD") ?? ""
+        if prebuilt.store.exists(ear) { env = env.clone().set("LD_PRELOAD", if others.is_empty() { ear } else { "$ear:$others" }) ?? env }
+    }
     let start = std.sys.Clock.wall().ns
     let (code, seen) = try {
-        prebuilt.watch.run(argv, std.sys.Env.snapshot(), prebuilt.watch.Where {
+        prebuilt.watch.run(argv, env, prebuilt.watch.Where {
             root, target: args[3].clone(), at: args[4].clone(), to: args[5].clone(), cwd: args[4].clone()
         })?
     } catch { _ => return REFUSED }

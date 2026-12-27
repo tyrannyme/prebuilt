@@ -1,0 +1,134 @@
+/// The variables that anyone in the compiler asks for.
+///
+/// A read of the environment is a read of memory, and no filter sees it. But a program asks libc for a variable, and a
+/// library that is loaded first can stand in for libc's `getenv`. This one looks for a file called `/\x02env/NAME`, which
+/// isn't there, and goes on to libc. The watcher sees all that is looked for, so now it knows the name.
+///
+/// The library is one function and the least that a loader takes for a library. It is written here byte by byte, so that
+/// this program stays one file and nothing else runs inside rustc.
+namespace prebuilt.ear
+
+/// What a name comes after.
+pub const ASKED: str = "/\u{2}env/"
+/// Longer names are cut, and a cut name says nothing.
+pub const LONGEST: u64 = 240
+
+/// Where the library is, or none when a loader couldn't be told of it.
+pub fn place(home: str) -> Option<str> { if home.contains(" ") || home.contains(":") { .None } else { .Some("$home/ear.so") } }
+
+/// Bytes of the function, whose last jump counts from its end.
+const LENGTH: u64 = 85
+
+fn code(got_from_end: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0xf3u8, 0x0f, 0x1e, 0xfa])                                // endbr64
+    b.push_bytes([0x57u8])                                                  // push rdi
+    b.push_bytes([0x48u8, 0x81, 0xec, 0x08, 0x01, 0, 0])                    // sub rsp, 264
+    b.push_bytes([0x48u8, 0xb8, 0x2f, 0x02, 0x65, 0x6e, 0x76, 0x2f, 0, 0])  // mov rax, "/\x02env/"
+    b.push_bytes([0x48u8, 0x89, 0x04, 0x24])                                // mov [rsp], rax
+    b.push_bytes([0x48u8, 0x8d, 0x74, 0x24, 0x06])                          // lea rsi, [rsp + 6]
+    b.push_bytes([0x31u8, 0xc9])                                            // xor ecx, ecx
+    b.push_bytes([0x81u8, 0xf9, 0xf0, 0, 0, 0])                             // next: cmp ecx, 240
+    b.push_bytes([0x73u8, 0x0e])                                            // jae cut
+    b.push_bytes([0x8au8, 0x04, 0x0f])                                      // mov al, [rdi + rcx]
+    b.push_bytes([0x88u8, 0x04, 0x0e])                                      // mov [rsi + rcx], al
+    b.push_bytes([0xffu8, 0xc1])                                            // inc ecx
+    b.push_bytes([0x84u8, 0xc0])                                            // test al, al
+    b.push_bytes([0x75u8, 0xec])                                            // jnz next
+    b.push_bytes([0xebu8, 0x04])                                            // jmp look
+    b.push_bytes([0xc6u8, 0x04, 0x0e, 0])                                   // cut: mov byte [rsi + rcx], 0
+    b.push_bytes([0x48u8, 0x89, 0xe7])                                      // look: mov rdi, rsp
+    b.push_bytes([0x31u8, 0xf6])                                            // xor esi, esi
+    b.push_bytes([0xb8u8, 0x15, 0, 0, 0])                                   // mov eax, 21 (access)
+    b.push_bytes([0x0fu8, 0x05])                                            // syscall
+    b.push_bytes([0x48u8, 0x81, 0xc4, 0x08, 0x01, 0, 0])                    // add rsp, 264
+    b.push_bytes([0x5fu8])                                                  // pop rdi
+    b.push_bytes([0xffu8, 0x25])                                            // jmp [rip + got]
+    b.push_u32_le(got_from_end)
+    b
+}
+
+const NAMES: str = "\0getenv\0secure_getenv\0"
+const HEAD: u64 = 64 + 4 * 56
+const HASH: u64 = HEAD
+const SYMS: u64 = HASH + 24
+const STRS: u64 = SYMS + 3 * 24
+const RELA: u64 = STRS + 24
+const CODE: u64 = RELA + 24
+const DATA: u64 = CODE + 96
+/// The writable part lies one page further in memory than in the file.
+const PAGE: u64 = 4096
+const DYNAMIC: u64 = 9 * 16
+const GOT: u64 = DATA + DYNAMIC
+
+fn part(mut b: std.bytes.Bytes, kind: u32, may: u32, at: u64, shift: u64, len: u64, align: u64) {
+    b.push_u32_le(kind)
+    b.push_u32_le(may)
+    b.push_u64_le(at)
+    b.push_u64_le(at + shift)
+    b.push_u64_le(at + shift)
+    b.push_u64_le(len)
+    b.push_u64_le(len)
+    b.push_u64_le(align)
+}
+
+fn symbol(mut b: std.bytes.Bytes, name: u32, home: u16, at: u64) {
+    b.push_u32_le(name)
+    // a function for everyone
+    b.push_bytes([0x12u8, 0])
+    b.push_u16_le(home)
+    b.push_u64_le(at)
+    b.push_u64_le(0)
+}
+
+fn fill(mut b: std.bytes.Bytes, to: u64) { while b.len() < to { b.push_byte(0u8) } }
+
+/// The library.
+pub fn library() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(1024)
+    // a 64-bit little-endian shared object for x86-64, with four parts and no sections
+    b.push_bytes([0x7fu8, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    b.push_u16_le(3u16)
+    b.push_u16_le(62u16)
+    b.push_u32_le(1u32)
+    b.push_u64_le(0)
+    b.push_u64_le(64)
+    b.push_u64_le(0)
+    b.push_u32_le(0u32)
+    for n in [64u16, 56, 4, 64, 0, 0] { b.push_u16_le(n) }
+    // what is read and run, what is written, where the loader begins, and a stack that nothing runs on
+    part(mut b, 1u32, 5u32, 0, 0, DATA, PAGE)
+    part(mut b, 1u32, 6u32, DATA, PAGE, DYNAMIC + 8, PAGE)
+    part(mut b, 2u32, 6u32, DATA, PAGE, DYNAMIC, 8)
+    part(mut b, 0x6474e551u32, 6u32, 0, 0, 0, 16)
+    // the table of names: one bucket with both
+    for n in [1u32, 3, 1, 0, 2, 0] { b.push_u32_le(n) }
+    fill(mut b, SYMS + 24)
+    symbol(mut b, 1u32, 1u16, CODE)
+    symbol(mut b, 8u32, 0u16, 0)
+    b.push_str(NAMES)
+    fill(mut b, RELA)
+    // libc's secure_getenv goes into the one slot
+    b.push_u64_le(GOT + PAGE)
+    b.push_u64_le((2 << 32) | 6)
+    b.push_u64_le(0)
+    b.push_bytes(code((GOT + PAGE - CODE - LENGTH).to_u32()))
+    fill(mut b, DATA)
+    for e in [(4u64, HASH), (5, STRS), (6, SYMS), (10, NAMES.len()), (11, 24), (7, RELA), (8, 24), (9, 24), (0, 0)] {
+        b.push_u64_le(e.0)
+        b.push_u64_le(e.1)
+    }
+    b.push_u64_le(0)
+    b
+}
+
+/// The names a library brings with it when it walks through the whole environment itself.
+pub fn walks(all: [u8]) -> bool {
+    for name in ["\0environ\0", "\0__environ\0", "\0_environ\0"] { if std.bytes.find(all, 0, all.len(), std.bytes.of_str(name)) < all.len() { return true } }
+    false
+}
+
+test "the code is as long as its last jump thinks" {
+    assert code(0u32).len() == LENGTH
+    assert library().len() == GOT + 8
+}

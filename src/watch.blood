@@ -176,6 +176,8 @@ fn look(pid: i32, traps: Vec<Trap>, mut info: Vec<u8>, mut seen: Seen)
     if name.is_empty() { return }
     let dir: Option<i32> = if trap.at { .Some(std.bytes.load_u32_le(info, 32 + (trap.path - 1) * 8).to_i32()) } else { .None }
     let .Some(path) = whole(pid, dir, name) else { return }
+    // the whole environment, read from the kernel
+    if path.starts_with("/proc/") && path.ends_with("/environ") { seen.note("${prebuilt.ear.ASKED}*", .Missed) }
     if path.starts_with("/proc/") || path.starts_with("/dev/") || path.starts_with("/sys/") { return }
     let flags: u64 = 0
     if trap.call == .Open { flags = std.bytes.load_u64_le(info, 32 + trap.flags * 8) & 0xffffffff }

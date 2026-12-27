@@ -6,7 +6,7 @@
 namespace prebuilt.key
 
 /// Counts in every key, so that another way of making results never meets the old ones.
-const VERSION: str = "prebuilt 2"
+const VERSION: str = "prebuilt 3"
 
 /// The first key: the compiler, what it was asked, and the variables that are cargo's and rustc's.
 pub fn asked(c: prebuilt.call.Call, p: prebuilt.call.Places, env: std.sys.EnvMap) -> str {
@@ -157,8 +157,16 @@ pub fn questions(
     let read: Map<str, bool> = Map.new<str, bool>()
     for s in seen { if s.0 == 'R' && s.1.ends_with(".rmeta") { read.insert(s.1.clone(), true) } }
     let macros = false
+    // the variables that were asked for by name, and whether somebody could have read more than those
+    let asked: Vec<str> = []
+    let walked = false
     let states = match c.states { .Some(d) => d.clone(), .None => "\u{2}" }
     for s in seen {
+        if s.1.starts_with(prebuilt.ear.ASKED) {
+            let name = s.1[prebuilt.ear.ASKED.len()..s.1.len()].clone()
+            if name == "*" || name.len() >= prebuilt.ear.LONGEST { walked = true } else { asked.push(name) }
+            continue
+        }
         let real = h.p.open(s.1)
         if s.1.contains("\n") { return .Never { why: "a file with a line's end in its name" } }
         if chatter(s.1, h.env) { continue }
@@ -184,16 +192,37 @@ pub fn questions(
             if programs.contains(name) && path.contains(dir) { continue }
             if (libs.contains(dir) || libs.contains(s.1)) && !inside(real, h.p.target) { continue }
         }
+        if s.1 == "${std.path.parent(h.p.at) ?? ""}/ear.so" { continue }
         if real.ends_with(".so") && inside(real, h.p.target) { macros = true }
+        // a library that a macro brings and that no linker asked for
+        let brought = s.0 == 'R' && (real.ends_with(".so") || real.contains(".so.")) && (inside(real, h.p.target) || !c.links && !own(real))
+        if brought && walks(real) { walked = true }
         lines.push("${std.text.from_scalar(s.0.to_u32())} ${h.p.common(s.1)}")
     }
     for name in programs { lines.push("P $name") }
     if programs.len() > 0 { for v in linker_hears() { lines.push("E $v") } }
     for v in vars { lines.push("E $v") }
-    if macros { lines.push("M variables") }
+    for v in asked { if !prebuilt.call.idle(v) { lines.push("E $v") } }
+    // rustc asks for some itself, so when nothing was heard the ear is deaf
+    if macros && (walked || asked.len() == 0) { lines.push("M variables") }
     lines.sort()
     lines.dedup()
     .Set { lines }
+}
+
+/// A library that rustc needs itself.
+fn own(path: str) -> bool {
+    for n in ["/librustc_driver-", "/libLLVM", "/libc.so", "/libm.so", "/libdl.so", "/libgcc_s.so", "/libpthread.so", "/librt.so", "/libz.so", "/libstdc++.so", "/libstd-"] {
+        if path.contains(n) { return true }
+    }
+    false
+}
+
+/// Does a library read all variables without asking for one by name?
+fn walks(path: str) -> bool needs { std.os.Libc } {
+    let map = try { std.os.mmap_ro(path)? } catch { _ => return true }
+    defer { std.ReadMap.close(move map) ?? () }
+    prebuilt.ear.walks(map.view_of())
 }
 
 fn inside(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }

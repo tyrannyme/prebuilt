@@ -1,0 +1,63 @@
+# Prebuilt
+
+<p>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/written_in-Blood-b3122a.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written_in-Blood-b3122a.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/runs_on-Linux_x86--64-555.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Runs on Linux x86-64" src="https://shieldcn.dev/badge/runs_on-Linux_x86--64-555.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture>
+</p>
+
+Prebuilt compiles a Rust crate once and gives the result to every other checkout on the computer.
+
+Put this in `~/.cargo/config.toml`, or in a project's `.cargo/config.toml`:
+
+```toml
+[build]
+rustc-wrapper = "/path/to/prebuilt"
+```
+
+Then build as always. The next worktree, on any branch and in any folder, takes what is already compiled.
+
+## What it does
+
+- **It gives finished results away.** Libraries, procedural macros, linked programs, tests and clippy's findings. On btrfs a copy shares its blocks with the store, so it takes next to no disk.
+- **It lends rustc's incremental state.** When a checkout edits a big crate it never compiled itself, rustc starts from the state of the checkout that is most alike, and compiles the difference.
+- **It compiles a thing once at a time.** When two checkouts want the same crate, one compiles it and the other waits for the result.
+- **It looks after itself.** The store stays under 30 GB on each disk, and what was used longest ago goes first.
+
+## How it knows that a result fits
+
+Cargo knows which sources a crate has. It doesn't know what a procedural macro read, which linker ran, or that a file was looked for and wasn't there. So Prebuilt watches the compiler: a seccomp filter stops it, and everything it starts, whenever it opens, looks for, lists, starts or writes a file.
+
+What it saw becomes a list of questions: what is in this file, what does this folder list, is this place still empty, what does this variable say. Another checkout gets the result only when it gives the same answer to every one of them. When something can't be asked again, such as what a macro heard over the network, the result isn't kept.
+
+Two checkouts would still differ by their paths. So the compiler runs in a mount namespace of its own, where every checkout and every build folder is at the same place. That needs no root and no nightly compiler.
+
+A crate that bakes its folder in with `env!("CARGO_MANIFEST_DIR")` really is different in each checkout, and so is every crate that uses it. `prebuilt why` names such crates.
+
+## Commands
+
+```
+prebuilt         what was taken from the store, and what the store holds
+prebuilt why     what was compiled in this folder lately, and what was different
+prebuilt why X   the same for the crate X, wherever it was compiled
+prebuilt check   reads the whole store, and throws out what isn't as it was kept
+prebuilt tidy    makes the store fit its size now; it does so by itself, too
+prebuilt clean   empties the store
+```
+
+| Variable | What it does |
+|---|---|
+| `PREBUILT=off` | Compiles as if Prebuilt weren't there |
+| `PREBUILT_GB=30` | How much the store may hold on each disk |
+| `PREBUILT_HOME` | Where the notes are, `~/.cache/prebuilt` unless you say otherwise |
+| `PREBUILT_VIA` | A program to start each compile through, such as a queue. A result from the store doesn't go through it |
+
+## Build it
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+
+```sh
+blood build prebuilt.main --release -o out/prebuilt
+blood test
+```
+
+The tests run the real cargo on small workspaces and try to make the store give a wrong result: files that macros read silently, edits in the middle of a compile, compilers that are killed, a damaged store, and long random walks of edits over three checkouts.

@@ -84,6 +84,13 @@ use proc_macro::TokenStream;
 #[proc_macro] pub fn var(_: TokenStream) -> TokenStream {
     format!("{:?}", std::env::var("MY_THING").unwrap_or("none".into())).parse().unwrap()
 }
+#[proc_macro] pub fn vars(_: TokenStream) -> TokenStream {
+    format!("{}", std::env::vars().filter(|(k, _)| k.starts_with("MY_")).count()).parse().unwrap()
+}
+#[proc_macro] pub fn kernel(_: TokenStream) -> TokenStream {
+    let all = String::from_utf8_lossy(&std::fs::read("/proc/self/environ").unwrap()).into_owned();
+    format!("{}", all.split('\0').filter(|v| v.starts_with("MY_")).count()).parse().unwrap()
+}
 #[proc_macro] pub fn place(_: TokenStream) -> TokenStream {
     format!("{:?}", std::env::var("CARGO_MANIFEST_DIR").unwrap()).parse().unwrap()
 }
@@ -234,6 +241,25 @@ test "a variable that a macro reads without telling anyone counts" {
         assert w.run_with("one", "MY_THING=x", "")? == "x"
         assert w.run_with("two", "MY_THING=y", "")? == "y"
         assert w.run("three")? == "none"
+    }
+}
+
+test "a variable that no macro asks for doesn't count, unless one reads them all" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let asks = "#[proc_macro] pub fn var(_: proc_macro::TokenStream) -> proc_macro::TokenStream { format!(\"{:?}\", std::env::var(\"MY_THING\").unwrap()).parse().unwrap() }\n"
+        for n in ["one", "two", "three"] { w.tree(n, say("mac::var!()"), asks)? }
+        assert w.run_with("one", "MY_THING=x", "")? == "x"
+        assert w.run_with("two", "MY_THING=x MY_OTHER=y", "")? == "x"
+        assert w.took("two", "lib")
+        assert w.run_with("three", "MY_THING=z", "")? == "z"
+        for m in ["vars", "kernel"] {
+            for n in ["one", "two"] { w.tree("$m$n", say("mac::$m!()"), READS)? }
+            assert w.run_with("${m}one", "MY_THING=x", "")? == "1"
+            assert w.run_with("${m}two", "MY_THING=x MY_OTHER=y", "")? == "2"
+        }
     }
 }
 

@@ -43,6 +43,16 @@ pub fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } 
     std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
 }
 
+/// Writes a small file straight to its place, for a folder that only cargo looks in, and only once it is told.
+pub fn lay(path: str, text: str) needs { Disk } fails { std.os.Errno } {
+    std.os.unlink_bytes_quiet(std.bytes.of_str(path))
+    let fd = std.os.Libc.open(path, 0x800c1, 0x1a4u32)?
+    defer prebuilt.os.Sys.close(fd)
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < b.len() { at = at + std.os.Libc.write(fd, b[at..b.len()])?.to_u64() }
+}
+
 // ---- the table of hashes that are known ----
 
 const SLOTS: u64 = 0x80000
@@ -133,7 +143,7 @@ pub fn clone_file(from: str, to: str, mode: u32) needs { Disk } fails { std.os.E
     let src = std.os.Libc.open(from, 0x80000, 0u32)?
     defer prebuilt.os.Sys.close(src)
     // O_WRONLY, O_CREAT, O_EXCL, O_CLOEXEC
-    let dst = std.os.Libc.open(to, 0x800c1, 0x180u32)?
+    let dst = std.os.Libc.open(to, 0x800c1, mode)?
     defer prebuilt.os.Sys.close(dst)
     errdefer std.os.unlink_bytes_quiet(std.bytes.of_str(to))
     let shared = try { let _ = prebuilt.os.Sys.ioctl(dst, 0x40049409, src.to_u64())?; true } catch { _ => false }
@@ -146,7 +156,10 @@ pub fn clone_file(from: str, to: str, mode: u32) needs { Disk } fails { std.os.E
             while at < n.to_u64() { at = at + std.os.Libc.write(dst, buf[at..n.to_u64()])?.to_u64() }
         }
     }
-    let _ = prebuilt.os.Sys.fchmod(dst, mode)?
+    let st = std.sys.zero_stat()
+    let _ = std.os.Libc.fstat(dst, mut st)?
+    // where the user's mask took something away
+    if std.sys.stat_mode(st).to_u32() & 0x1ff != mode { let _ = prebuilt.os.Sys.fchmod(dst, mode)? }
 }
 
 fn Store.path(s: Store, hash: str) -> str { "${s.disk}/files/${hash[0..2]}/$hash" }
@@ -196,8 +209,11 @@ fn size(path: str) -> Option<u64> needs { std.sys.Fs } {
     try { Option.Some(stat(path)?.len) } catch { _ => .None }
 }
 
-/// Brings a file's age to now.
-pub fn touch(path: str) needs { std.os.Libc, prebuilt.os.Sys } {
+/// Says that something was wanted, for the tidying goes by age. Once an hour is enough: each change to the disk has to wait
+/// for every other program's.
+pub fn touch(path: str) needs { std.os.Libc, prebuilt.os.Sys, std.sys.Fs, std.sys.Clock } {
+    let last = try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => return }
+    if std.sys.Clock.wall().ns - last < 3600000000000 { return }
     let _ = prebuilt.os.Sys.utimensat(-100, prebuilt.os.cstr(path), 0, 0) ?? 0
 }
 
@@ -207,10 +223,10 @@ pub struct Made { name: str, hash: str, len: u64, mode: u32, text: bool }
 /// Puts a stored file in its place, in one step.
 pub fn Store.give(s: Store, k: Known, m: Made, to: str) -> bool needs { Disk, std.sys.Clock } {
     let .Some(from) = s.find(m.hash, m.len) else { return false }
-    let t = temp(to)
     try {
-        clone_file(from, t, m.mode)?
-        std.sys.Fs.rename(t, to)?
+        // straight to its place: cargo takes nothing for made before this program says so
+        std.os.unlink_bytes_quiet(std.bytes.of_str(to))
+        clone_file(from, to, m.mode)?
         let h: [u8; 32] = [0u8; 32]
         let _ = std.enc.hex_decode(m.hash, mut h)?
         k.learn(stat(to)?, h, 0, true)
@@ -261,6 +277,8 @@ fn top(path: str) -> str needs { std.sys.Fs, prebuilt.os.Sys } {
 /// The stores for a build in `target`.
 pub fn open(home: str, target: str) -> Store needs { Disk } fails { std.sys.IoError } {
     for d in ["sets", "results", "out", "locks", "ws", "to"] { std.sys.Fs.make_dir_all("$home/$d")? }
+    let ear = "$home/ear.so"
+    if !exists(ear) { std.sys.Fs.write_atomic(ear, prebuilt.ear.library())? }
     let list = try { std.sys.Fs.read_text("$home/disks")? } catch { _ => "" }
     let disks: Vec<str> = [home.clone()]
     for l in list.lines() { if !l.is_empty() { disks.push(l.clone()) } }
