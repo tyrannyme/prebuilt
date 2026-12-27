@@ -26,6 +26,8 @@ pub extern service Sys {
     fn pwrite(fd: i32, bytes: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
     fn access(@ptr path: [u8], how: i32) -> i32 fails { std.os.Errno } = "access"
     fn utimensat(dir: i32, @ptr path: [u8], times: u64, flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn setsid() -> i32 = "setsid"
+    fn nice(by: i32) -> i32 = "nice"
     fn getuid() -> u32 = "getuid"
     fn getgid() -> u32 = "getgid"
     fn getppid() -> i32 = "getppid"
@@ -39,4 +41,18 @@ pub fn cstr(s: str) -> Vec<u8> {
     let v = std.bytes.of_str(s)
     v.push(0u8)
     v
+}
+
+/// Goes on alone: the caller returns to cargo, and what runs in the child holds nothing cargo waits for but `spared`.
+/// Says whether this is the child, or none when there can't be one.
+pub fn alone(spared: [i32]) -> Option<bool> needs { Sys, std.os.Libc } {
+    let pid = Sys.fork() ?? -1
+    if pid < 0 { return .None }
+    if pid > 0 { return .Some(false) }
+    let _ = Sys.setsid()
+    let _ = Sys.nice(10)
+    for fd in 0i32..1024i32 { if !spared.any(|s| s == fd) { let _ = Sys.close(fd) } }
+    // the first three stay taken, so that no word of ours lands in a file that is opened next
+    for _ in 0..3 { let _ = std.os.Libc.open("/dev/null", 2, 0u32) ?? -1 }
+    .Some(true)
 }

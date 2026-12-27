@@ -14,10 +14,7 @@ pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
     let last = try { std.sys.Fs.stat(stamp)?.modified.ns } catch { _ => 0 }
     if now - last < EVERY { return }
     try { std.sys.write_text(stamp, "")? } catch { _ => return }
-    let pid = prebuilt.os.Sys.fork() ?? -1
-    if pid != 0 { return }
-    // cargo waits until nobody holds what the compiler writes to
-    for fd in 0i32..256i32 { let _ = prebuilt.os.Sys.close(fd) }
+    if !(prebuilt.os.alone([]) ?? false) { return }
     let _ = tidy(s, limit(std.sys.Env.snapshot())) ?? 0
     prebuilt.os.Sys.leave(0)
 }

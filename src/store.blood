@@ -73,7 +73,7 @@ fn row(m: [u8; 32], h: [u8; 32]) -> std.bytes.Bytes {
 }
 
 /// The files whose hashes are known, open for as long as one command runs.
-pub struct Known { priv fd: i32 }
+pub struct Known { fd: i32 }
 
 pub fn Known.open(s: Store) -> Known needs { std.os.Libc } {
     // O_RDWR, O_CREAT, O_CLOEXEC

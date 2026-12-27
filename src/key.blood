@@ -82,6 +82,8 @@ pub fn answer(h: Here, line: str) -> str needs { prebuilt.store.Disk, std.sys.Cl
         'P' => h.p.common(which(about, h.env)),
         // as the compiler gets it: a checkout's own folder, where it is baked in, makes a result of that checkout alone
         'E' => if about == "OUT_DIR" { h.p.shared.clone() } else { h.env.get(about) ?? "\u{2}" },
+        // a result that says where it was made is of that place alone
+        'B' => "${match h.p.root { .Some(r) => r.clone(), .None => "" }} ${h.p.target}",
         'M' => prebuilt.store.hex(std.hash.blake3(std.text.join(variables(h.p, h.env, .Rest), "\n"))),
         _ => "?",
     }
@@ -109,12 +111,31 @@ fn chatter(path: str, env: std.sys.EnvMap) -> bool {
 }
 
 /// A set, or why the compile can't have one.
-pub enum Found { Set { lines: Vec<str>, start: i64 }, Never { why: str } }
+pub enum Found { Set { lines: Vec<str> }, Never { why: str } }
 
-/// Turns what the watcher saw into the questions of a set. `start` is when the compiler started: a file that changed after
-/// that may have been read before or after, so the result is nobody's.
+/// Did anything that a set asks about change since `start`, when the compiler did? Asked after the answers are known: what
+/// has not changed by then was, as the compiler read it, what the answers say. A result with a change is nobody's.
+pub fn changed(h: Here, lines: Vec<str>, answers: Vec<str>, start: i64) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..lines.len() {
+        let l = lines[i]
+        let kind = l.byte(0)
+        if kind == 'A' && answers[i] != "-" || kind == 'S' && answers[i] == "-" { return .Some("${l[2..l.len()]} came or went meanwhile") }
+        if kind != 'R' && kind != 'X' && kind != 'D' { continue }
+        if answers[i] == "-" { return .Some("${l[2..l.len()]} can't be read") }
+        let real = h.p.here(l[2..l.len()].clone().replace("\u{1}o", h.p.shared))
+        let st = try { prebuilt.store.stat(real)? } catch { _ => return .Some("${l[2..l.len()]} went away meanwhile") }
+        let built = inside(real, h.p.target) || !h.p.shared.is_empty() && inside(real, h.p.shared)
+        // the disk's clock lags by a tick, so a source needs to be older than that. What cargo built is written once, but
+        // as other compiles go on, cargo links it to a second name and may set its time to when its own compile began
+        let last = if built { st.modified.ns } else { st.changed.ns + 20000000 }
+        if last >= start { return .Some("${l[2..l.len()]} changed meanwhile") }
+    }
+    .None
+}
+
+/// Turns what the watcher saw into the questions of a set.
 pub fn questions(
-    c: prebuilt.call.Call, h: Here, seen: Vec<(u8, str)>, made: Vec<str>, net: bool, vars: Vec<str>, start: i64
+    c: prebuilt.call.Call, h: Here, seen: Vec<(u8, str)>, made: Vec<str>, net: bool, vars: Vec<str>
 ) -> Found needs { prebuilt.store.Disk } {
     if net { return .Never { why: "it talked to a socket" } }
     let lines: Vec<str> = []
@@ -137,7 +158,8 @@ pub fn questions(
         if inside(real, states) { continue }
         let mine = inside(real, c.out_dir)
         if s.0 == 'W' {
-            if mine || s.1.starts_with("$temp/") || s.1.starts_with("/tmp/") { continue }
+            let ours = match c.root { .Some(r) => inside(real, r), .None => false }
+            if mine || !ours && (s.1.starts_with("$temp/") || s.1.starts_with("/tmp/")) { continue }
             return .Never { why: "it wrote ${s.1}" }
         }
         if made.contains(real) { continue }
@@ -152,11 +174,6 @@ pub fn questions(
             if programs.contains(name) && path.contains(dir) { continue }
             if (libs.contains(dir) || libs.contains(s.1)) && !inside(real, h.p.target) { continue }
         }
-        if s.0 != 'A' && s.0 != 'S' {
-            let st = try { prebuilt.store.stat(real)? } catch { _ => return .Never { why: "${s.1} went away meanwhile" } }
-            if st.changed.ns >= start { return .Never { why: "${h.p.common(s.1)} changed meanwhile" } }
-        }
-        if (s.0 == 'A') != prebuilt.watch.kind(real).is_none() { return .Never { why: "${s.1} came or went meanwhile" } }
         if real.ends_with(".so") && inside(real, h.p.target) { macros = true }
         lines.push("${std.text.from_scalar(s.0.to_u32())} ${h.p.common(s.1)}")
     }
@@ -166,7 +183,7 @@ pub fn questions(
     if macros { lines.push("M variables") }
     lines.sort()
     lines.dedup()
-    .Set { lines, start }
+    .Set { lines }
 }
 
 fn inside(path: str, dir: str) -> bool { path == dir || path.starts_with("$dir/") }

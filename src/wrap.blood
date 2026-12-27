@@ -1,14 +1,6 @@
 /// What happens when cargo calls the compiler: the result is taken from the store, or waited for, or made and kept.
 namespace prebuilt.wrap
 
-/// How a call went, for the log.
-pub struct Went {
-    how: str
-    why: str
-    /// Milliseconds the compiler took, now or when the result was made.
-    took: u64
-}
-
 struct Work {
     c: prebuilt.call.Call
     h: prebuilt.key.Here
@@ -282,45 +274,71 @@ fn variables(deps: str) -> Vec<str> {
     out
 }
 
+/// Does a file say where its checkout or its build folder is? The compiler isn't told, but a macro may ask.
+fn names(path: str, p: prebuilt.call.Places) -> bool needs { std.os.Libc } {
+    let map = try { std.os.mmap_ro(path)? } catch { _ => return true }
+    defer { std.ReadMap.close(move map) ?? () }
+    let found = within(map.view_of(), p.target)
+    if p.root is .Some(root) { found = found || within(map.view_of(), root) }
+    found
+}
+
+fn within(all: [u8], s: str) -> bool { std.bytes.find(all, 0, all.len(), std.bytes.of_str(s)) < all.len() }
+
+/// What a compile left: what the compiler said, the files it made as they are now, and its list of what it read.
+struct End { said: str, files: Vec<(str, std.sys.Stat)>, deps_path: str, deps: str }
+
+/// Looks at what was made, and brings the list to cargo's names. This is all that cargo has to wait for.
+fn Work.end(w: Work, said: str) -> End needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let e = End { said: said.clone(), files: [], deps_path: "", deps: "" }
+    for path in artifacts(said) {
+        if path.ends_with(".d") {
+            let text = std.sys.Fs.read_text(path)?
+            e.deps = w.h.p.told(text)
+            if e.deps != text { prebuilt.store.put(path, e.deps)? }
+            e.deps_path = path.clone()
+        } else {
+            let st = prebuilt.store.stat(path)?
+            if st.kind != .File || (std.path.parent(path) ?? "") != w.c.out_dir { fail std.Malformed { at: 0 } }
+            e.files.push((path.clone(), st))
+        }
+    }
+    e
+}
+
+/// Is it still the file that it was? Cargo may have linked it to a second name and set its time back to when the compile
+/// began; whoever writes it anew sets it forward.
+fn same(now: std.sys.Stat, was: std.sys.Stat) -> bool {
+    now.dev == was.dev && now.inode == was.inode && now.len == was.len && now.modified.ns <= was.modified.ns
+}
+
 /// What was kept: the questions with their answers and the folder of the incremental state, or why nothing was.
 enum Kept { Yes { lines: Vec<str>, answers: Vec<str>, state: str }, No { why: str } }
 
 /// Keeps what a compile made.
-fn Work.keep(w: Work, said: str, report: str, took: u64) -> Kept
+fn Work.keep(w: Work, end: End, report: str, took: u64) -> Kept
     needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let .Some((seen, net, start)) = read_report(report) else { return .No { why: "the watcher has no report" } }
     let made: Vec<prebuilt.store.Made> = []
-    let vars: Vec<str> = []
-    let deps: Option<(str, str)> = .None
-    for path in artifacts(said) {
-        if (std.path.parent(path) ?? "") != w.c.out_dir { return .No { why: "it made $path" } }
-        if path.ends_with(".d") {
-            let text = std.sys.Fs.read_text(path) ?? ""
-            vars = variables(text)
-            let ours = w.h.p.told(text)
-            if ours != text { prebuilt.store.put(path, ours)? }
-            deps = .Some((path.clone(), w.h.p.common(ours)))
-        }
+    let vars = variables(end.deps)
+    let q = prebuilt.key.questions(w.c, w.h, seen, [f.0.clone() for f in end.files], net, vars)
+    let lines = match move q { .Set { lines } => lines, .Never { why } => return .No { why } }
+    for f in end.files { if names(f.0, w.h.p) { lines.push("B place"); break } }
+    let answers = [prebuilt.key.answer(w.h, l) for l in lines]
+    for f in end.files {
+        let hash = w.s.keep(w.h.k, f.0)?
+        // another compile of the same crate may have put its own there by now
+        if !same(prebuilt.store.stat(f.0)?, f.1) { return .No { why: "another compile followed at once" } }
+        made.push(prebuilt.store.Made { name: f.0[w.c.out_dir.len() + 1..f.0.len()].clone(), hash, len: f.1.len, mode: (f.1.mode & 0x1ff).to_u32(), text: false })
     }
-    let q = prebuilt.key.questions(w.c, w.h, seen, artifacts(said), net, vars, start)
-    let lines = match move q { .Set { lines, .. } => lines, .Never { why } => return .No { why } }
-    let answers: Vec<str> = []
-    for l in lines { answers.push(prebuilt.key.answer(w.h, l)) }
-    for i in 0..lines.len() { if answers[i] == "-" && (lines[i].byte(0) == 'R' || lines[i].byte(0) == 'X') { return .No { why: "${lines[i]} can't be read" } } }
-    for path in artifacts(said) {
-        let name = path[w.c.out_dir.len() + 1..path.len()].clone()
-        if path.ends_with(".d") { continue }
-        let st = prebuilt.store.stat(path)?
-        if st.kind != .File { return .No { why: "$path is no file" } }
-        let hash = w.s.keep(w.h.k, path)?
-        made.push(prebuilt.store.Made { name, hash, len: st.len, mode: (st.mode & 0x1ff).to_u32(), text: false })
-    }
-    if deps is .Some((path, text)) {
+    if prebuilt.key.changed(w.h, lines, answers, start) is .Some(why) { return .No { why } }
+    if !end.deps_path.is_empty() {
+        let text = w.h.p.common(end.deps)
         made.push(prebuilt.store.Made {
-            name: path[w.c.out_dir.len() + 1..path.len()].clone(), hash: w.s.keep_text(w.h.k, text)?, len: text.len(), mode: 0x1a4, text: true
+            name: end.deps_path[w.c.out_dir.len() + 1..end.deps_path.len()].clone(), hash: w.s.keep_text(w.h.k, text)?, len: text.len(), mode: 0x1a4, text: true
         })
     }
-    let words = w.h.p.common(said)
+    let words = w.h.p.common(end.said)
     let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took }
     let key = prebuilt.key.result(w.asked, lines, answers)
     // the result first: a set without one is only a question
@@ -474,11 +492,8 @@ pub fn run(argv: Vec<str>) -> u8 needs { All } {
         prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", 0, 0)
         return plain(argv, env)
     } }
-    let (code, went) = w.go()
-    let what = if w.c.tests { "${w.c.crate_name} (test)" } else { w.c.crate_name.clone() }
-    prebuilt.log.write(w.s.home, cwd, what, went.how, went.why, (std.perf.now_ns() - begun) / 1000000, went.took)
+    let code = w.go(begun)
     if code == REFUSED { return plain(argv, env) }
-    prebuilt.tidy.now_and_then(w.s)
     code
 }
 
@@ -497,32 +512,62 @@ fn ready(c: prebuilt.call.Call, env: std.sys.EnvMap) -> Work
     Work { c: c.clone(), h: prebuilt.key.Here { k, p, env: env.clone() }, s, asked }
 }
 
+fn since(begun: u64) -> u64 { (std.perf.now_ns() - begun) / 1000000 }
+
+fn Work.log(w: Work, how: str, why: str, spent: u64, took: u64) needs { All } {
+    let what = if w.c.tests { "${w.c.crate_name} (test)" } else { w.c.crate_name.clone() }
+    prebuilt.log.write(w.s.home, w.c.cwd, what, how, why, spent, took)
+}
+
+/// Takes the stored result, when there is one.
+fn Work.take(w: Work, begun: u64, waited: bool) -> bool needs { All } {
+    let .Some(key) = w.lookup() else { return false }
+    let .Some(took) = w.give(key) else { return false }
+    w.log(if waited { "wait" } else { "hit" }, "", since(begun), took)
+    true
+}
+
 /// Takes the result, waits for it or makes it.
-fn Work.go(w: Work) -> (u8, Went) needs { All } {
-    if w.lookup() is .Some(key) { if w.give(key) is .Some(took) { return (0, Went { how: "hit", why: "", took }) } }
+fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
+    if w.take(begun, false) { return 0 }
     let guess = w.guess()
     let (lock, waited) = hold(w.s, guess)
-    defer release(w.s, guess, lock)
     // whoever compiled it meanwhile has kept it
-    if w.lookup() is .Some(key) { if w.give(key) is .Some(took) { return (0, Went { how: if waited { "wait" } else { "hit" }, why: "", took }) } }
-    let lent = w.lend_state()
+    if w.take(begun, waited) { release(w.s, guess, lock); return 0 }
+    let how = if w.lend_state() { "lent" } else { "made" }
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
-    defer std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { code } => return (REFUSED, Went { how: "plain", why: "errno $code", took: 0 }) }
-    let took = (std.perf.now_ns() - from) / 1000000
-    let how = if lent { "lent" } else { "made" }
-    if code == REFUSED { return (code, Went { how: "plain", why: "this system lets nobody watch or mount", took: 0 }) }
-    if code != 0 { return (code, Went { how: "failed", why: "", took }) }
+    let (code, said) = try { w.compile(report)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let took = since(from)
+    let why = if code == REFUSED { "this system lets nobody watch or mount" } else { if code != 0 { "it failed" } else { "" } }
+    let end = End { said: "", files: [], deps_path: "", deps: "" }
+    if why.is_empty() { try { end = w.end(said)? } catch { _ => why = "what it made isn't where it said" } }
+    let spent = since(begun)
+    // cargo goes on with what was made while this is kept: a disk that shares blocks writes them out first
+    let child: Option<bool> = if why.is_empty() { prebuilt.os.alone([lock, w.h.k.fd]) } else { .None }
+    if child == .Some(false) { return code }
+    if why.is_empty() { why = w.keep_all(end, report, took) }
+    std.os.unlink_bytes_quiet(std.bytes.of_str(report))
+    w.log(if code == 0 || code == REFUSED { how } else { "failed" }, why, spent, took)
+    release(w.s, guess, lock)
+    if child == .Some(true) {
+        prebuilt.tidy.now_and_then(w.s)
+        prebuilt.os.Sys.leave(0)
+    }
+    code
+}
+
+/// Keeps the result, and the incremental state of a compile that was worth one. Says why not, or nothing.
+fn Work.keep_all(w: Work, end: End, report: str, took: u64) -> str needs { All } {
     try {
-        match w.keep(said, report, took)? {
-            .No { why } => (code, Went { how, why, took }),
+        match w.keep(end, report, took)? {
+            .No { why } => why,
             .Yes { lines, answers, state } => {
-                if took >= 1000 && !state.is_empty() { w.keep_state(state, lines, answers)? }
-                (code, Went { how, why: "", took })
+                if took >= 1000 && !state.is_empty() { try { w.keep_state(state, lines, answers)? } catch { _ => () } }
+                ""
             }
         }
-    } catch { _ => (code, Went { how, why: "it couldn't be kept", took }) }
+    } catch { _ => "it couldn't be kept" }
 }
 
 /// `prebuilt :watch REPORT ROOT CWD COMPILER...`: the compiler's side of a compile.
