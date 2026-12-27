@@ -57,4 +57,37 @@ test "two libraries are the same whatever their objects are called, and only the
     }
 }
 
+fn member(name: str, body: str) -> str {
+    let n = "${body.len()}"
+    "$name${std.text.repeat(" ", 48 - name.len())}$n${std.text.repeat(" ", 10 - n.len())}`\n$body${if body.len() % 2 == 1 { "\n" } else { "" }}"
+}
+
+test "a build folder without cargo's tag is known by its shape" {
+    assert prebuilt.call.top("/a/build/x/target/quick/build/lib/00ff/out") == "/a/build/x/target"
+    assert prebuilt.call.top("/a/target/x86_64-pc-windows-gnu/release/build/lib/00ff/out") == "/a/target"
+    assert prebuilt.call.top("/a/elsewhere") == "/a/elsewhere"
+}
+
+test "what rustc notes about a crate is told from its code" {
+    let a = std.bytes.of_str("!<arch>\n${member("/", "table")}${member("lib.rmeta/", "notes")}${member("/0", "code")}${member("/20", "more")}")
+    let b = std.bytes.of_str("!<arch>\n${member("/", "tables")}${member("lib.rmeta/", "other notes")}${member("/0", "code")}${member("/20", "more")}")
+    let c = std.bytes.of_str("!<arch>\n${member("/", "table")}${member("lib.rmeta/", "notes")}${member("/0", "cope")}${member("/20", "more")}")
+    let d = std.bytes.of_str("!<arch>\n${member("/", "table")}${member("lib.rmeta/", "notes")}${member("/0", "code")}")
+    assert prebuilt.wrap.same_code(a, b)
+    assert !prebuilt.wrap.same_code(a, c)
+    assert !prebuilt.wrap.same_code(a, d)
+}
+
+test "only a mistake with a place in the source is the crate's own" {
+    assert !prebuilt.wrap.ours(1u8, mistake("mismatched types", "{\"line_start\":1}"))
+    assert prebuilt.wrap.ours(1u8, mistake("linking with `cc` failed", ""))
+    assert prebuilt.wrap.ours(1u8, mistake("proc macro panicked", "{\"line_start\":1}"))
+    assert prebuilt.wrap.ours(101u8, mistake("mismatched types", "{\"line_start\":1}"))
+    assert prebuilt.wrap.ours(1u8, "")
+}
+
+fn mistake(what: str, span: str) -> str {
+    "{\"message\":\"$what\",\"level\":\"error\",\"spans\":[$span],\"children\":[]}\n{\"message\":\"aborting due to 1 previous error\",\"level\":\"error\",\"spans\":[],\"children\":[]}\n"
+}
+
 fn holds(s: str) -> bool { prebuilt.wrap.within(std.bytes.of_str(s), "/w/h", "/w/home") }

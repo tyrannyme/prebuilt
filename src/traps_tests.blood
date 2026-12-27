@@ -410,6 +410,43 @@ test "what is compiled again to prove it comes out as it was kept, unless a macr
     }
 }
 
+test "when this program breaks in the middle, the compiler goes on without it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.tree("one", say("mac::slow!()"), READS)?
+        w.write("one/lib/secret.txt", "s")?
+        // the one that does the work: its parent is this program, and it isn't the watcher
+        let hit = "for n in $$(pgrep -x $$(basename ${w.bin})); do p=/proc/$$n; up=$$(awk '/^PPid/{print $$2}' $$p/status 2>/dev/null); [ $$p/exe -ef ${w.bin} ] && [ $$p/cwd -ef ${w.dir}/one ] && [ /proc/$$up/exe -ef ${w.bin} ] && ! grep -qa :watch $$p/cmdline && kill -9 $$n && touch ../killed; done"
+        let o = sh("${w.dir}/one", "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin}; cargo build -q & b=$$!; for i in $$(seq 400); do [ -e ../slow ] && break; sleep 0.05; done; $hit; wait $$b && target/debug/app")?
+        assert prebuilt.store.exists("${w.dir}/killed")
+        assert o.stdout.trim() == "s"
+    }
+}
+
+test "a mistake is told once, and a build folder may be a link to elsewhere" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.tree("one", say("1 + \"a\""), "")?
+        let told = w.cargo("one", "", "build")?.stderr
+        assert told.split("cannot add").len() == 2
+        for n in ["one", "two"] { w.tree(n, say("mac::read!()"), READS)?; w.write("$n/lib/secret.txt", "s")? }
+        let _ = sh(w.dir, "mkdir -p disk/two && ln -s ../disk/two two/target")?
+        assert w.run("one")? == "s"
+        assert w.how("one", "app") == "made"
+        assert w.run("two")? == "s"
+        for c in ["mac", "lib", "app"] { assert w.took("two", c) }
+        w.write("two/lib/secret.txt", "other")?
+        // cargo doesn't know of that file, with us or without
+        let _ = sh(w.dir, "touch two/lib/src/lib.rs")?
+        assert w.run("two")? == "other"
+        assert w.run("one")? == "s"
+    }
+}
+
 test "warnings are said again" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

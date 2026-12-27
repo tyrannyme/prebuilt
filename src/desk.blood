@@ -87,7 +87,7 @@ fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } 
     print("\n")
     for span in [("last 24 hours", 86400i64), ("last 7 days", 604800i64)] {
         let (taken, made, saved, spent) = (0u64, 0u64, 0u64, 0u64)
-        let (proved, wrong) = (0u64, 0u64)
+        let (proved, alike, wrong) = (0u64, 0u64, 0u64)
         for r in rows {
             if now - r.at > span.1 { continue }
             match r.how {
@@ -96,13 +96,14 @@ fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } 
                 _ => ()
             }
             if r.how == "proved" { proved = proved + 1 }
+            if r.how == "alike" { alike = alike + 1 }
             if r.how == "wrong" { wrong = wrong + 1 }
         }
         let all = if taken + made == 0 { 1u64 } else { taken + made }
         let bar = taken * 20 / all
         print("  ${ink.faint(wide(span.0, 15))}${ink.good(std.text.repeat("█", bar))}${ink.faint(std.text.repeat("░", 20 - bar))}  ${ink.strong(right("${taken * 100 / all} %", 5))} taken   ${ink.strong(time(saved))} of compiling saved, ${time(spent)} done\n")
         print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(taken)} taken, ${count(made)} compiled")}\n")
-        if proved + wrong > 0 { print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(proved)} compiled again and the same")}${if wrong > 0 { ", ${ink.strong("${count(wrong)} not the same")}" } else { "" }}\n") }
+        if proved + alike + wrong > 0 { print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(proved)} compiled again and the same${if alike > 0 { ", ${count(alike)} the same code with other notes" } else { "" }}")}${if wrong > 0 { ", ${ink.strong("${count(wrong)} not the same")}" } else { "" }}\n") }
     }
     print("\n")
     let most = prebuilt.tidy.limit(env)
@@ -117,7 +118,7 @@ fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let found: Vec<prebuilt.log.Row> = []
     for r in prebuilt.log.read(home) {
-        if r.how == "hit" || r.how == "wait" || r.how == "proved" { continue }
+        if r.how == "hit" || r.how == "wait" || r.how == "proved" || r.how == "alike" { continue }
         let mine = if what.is_empty() { cwd == r.tree || cwd.starts_with("${r.tree}/") } else { r.what == what || r.what == "$what (test)" }
         if mine { found.push(r.clone()) }
     }

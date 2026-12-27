@@ -550,22 +550,60 @@ pub fn home(env: std.sys.EnvMap) -> str {
     env.get("PREBUILT_HOME") ?? "${env.get("XDG_CACHE_HOME") ?? "${env.get("HOME") ?? "/tmp"}/.cache"}/prebuilt"
 }
 
+/// Compiles or takes what cargo asks for. The work is done in a child of its own: whatever happens to that one, the compiler
+/// runs as if this program weren't there, and what cargo hears in the end is what the compiler says.
 pub fn run(argv: Vec<str>) -> u8 needs { All } {
     let begun = std.perf.now_ns()
     let env = std.sys.Env.snapshot()
     if (env.get("PREBUILT") ?? "") == "off" { return plain(argv, env) }
+    let pid = prebuilt.os.Sys.fork() ?? -1
+    if pid == 0 {
+        // ended with whoever asked
+        let _ = prebuilt.os.Sys.prctl(1, 9, 0, 0, 0) ?? 0
+        prebuilt.os.Sys.leave(match attempt(argv, env, begun) { 0 => WELL, 1 => BADLY, _ => 1i32 })
+    }
+    if pid < 0 { return plain(argv, env) }
+    let status = prebuilt.os.Status { value: 0 }
+    while true {
+        let ended = try { prebuilt.os.Sys.waitpid(pid, mut status, 0)? } catch { std.os.Errno { code } => if code == 4 { continue } else { -1 } }
+        if ended < 0 { return plain(argv, env) }
+        break
+    }
+    let code = prebuilt.watch.ended(status.value).to_i32()
+    if code == WELL { return 0 }
+    if code == BADLY { return 1 }
+    plain(argv, env)
+}
+
+/// What the child ends with when it did what was asked, and when the crate has a mistake. It has other codes when it breaks.
+const WELL: i32 = 200
+const BADLY: i32 = 201
+
+fn attempt(argv: Vec<str>, env: std.sys.EnvMap, begun: u64) -> u8 needs { All } {
     let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
     let c = try { prebuilt.call.read(argv, cwd, env)? } catch {
-        prebuilt.call.Not.Asks => return plain(argv, env),
-        prebuilt.call.Not.Shape { why } => { prebuilt.log.write(home(env), cwd, "?", "plain", why, "", 0, 0); return plain(argv, env) },
+        prebuilt.call.Not.Asks => return REFUSED,
+        prebuilt.call.Not.Shape { why } => { prebuilt.log.write(home(env), cwd, "?", "plain", why, "", 0, 0); return REFUSED },
     }
     let w = try { ready(c, env)? } catch { _ => {
         prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", "", 0, 0)
-        return plain(argv, env)
+        return REFUSED
     } }
-    let code = w.go(begun)
-    if code == REFUSED { return plain(argv, env) }
-    code
+    w.go(begun)
+}
+
+/// Can it be this program's doing that a compile failed? A mistake in a crate has a place in its source. Without one, or
+/// when the compiler or a macro broke or missed a file, it is compiled again without us.
+pub fn ours(code: u8, said: str) -> bool {
+    if code != 1 { return true }
+    let placed = false
+    for l in said.lines() {
+        if !l.contains("\"level\":\"error\"") || l.contains("\"message\":\"aborting due to") { continue }
+        if l.contains("\"spans\":[],") && !l.contains("\"spans\":[{") { return true }
+        if l.contains(" panicked\"") || l.contains("couldn't read ") { return true }
+        placed = true
+    }
+    !placed
 }
 
 /// How the watcher says that it couldn't watch. No compiler ends so.
@@ -614,9 +652,11 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     let from = std.perf.now_ns()
     let (code, said) = try { w.compile(report, true)? } catch { std.os.Errno { .. } => (REFUSED, "") }
     let took = since(from)
+    let again = code != 0 && ours(code, said)
     let why = if code == REFUSED { "this system lets nobody watch or mount" } else { if code != 0 { "it failed" } else { "" } }
+    if again && code != REFUSED { why = "it failed, and began again without prebuilt" }
     let end = End { said: "", files: [], deps_path: "", deps: "" }
-    if why.is_empty() { try { end = w.end(said)? } catch { _ => why = "what it made isn't where it said" } }
+    if why.is_empty() { try { end = w.end(said)? } catch { _ => { why = "what it made isn't where it said"; again = true } } }
     let spent = since(begun)
     // cargo goes on with what was made while this is kept: a disk that shares blocks writes them out first
     let child: Option<bool> = if why.is_empty() { prebuilt.os.alone([lock, w.h.k.fd]) } else { .None }
@@ -634,7 +674,7 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
         prebuilt.tidy.now_and_then(w.s)
         prebuilt.os.Sys.leave(0)
     }
-    code
+    if again { REFUSED } else { code }
 }
 
 /// Where incremental state is kept rustc names the objects in a library by chance: seven letters and digits before this.
@@ -664,6 +704,38 @@ pub fn but_names(a: [u8], b: [u8]) -> bool {
     true
 }
 
+/// Do two libraries hold the same objects, byte for byte? What rustc notes about the crate, for those that use it, and the
+/// tables of names and places before the objects aren't looked at.
+pub fn same_code(a: [u8], b: [u8]) -> bool {
+    let (x, y) = (objects(a), objects(b))
+    if x.len() == 0 || x.len() != y.len() { return false }
+    for i in 0..x.len() { if a[x[i].0..x[i].1] != b[y[i].0..y[i].1] { return false } }
+    true
+}
+
+/// Where the objects of an archive are.
+fn objects(a: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 8
+    while at + 60 <= a.len() {
+        let name = std.text.from_utf8_lossy(a[at..at + 16]).trim()
+        let .Some(len) = (try { Option.Some(std.num.parse_u64(std.text.from_utf8_lossy(a[at + 48..at + 58]).trim())?) } catch { _ => .None }) else { return [] }
+        let from = at + 60
+        if from + len > a.len() { return [] }
+        if name != "/" && name != "//" && name != "/SYM64/" && !name.starts_with("lib.rmeta") { out.push((from, from + len)) }
+        at = from + len + len % 2
+    }
+    out
+}
+
+fn same_code_in(one: str, other: str) -> bool needs { std.os.Libc } {
+    let a = try { std.os.mmap_ro(one)? } catch { _ => return false }
+    defer { std.ReadMap.close(move a) ?? () }
+    let b = try { std.os.mmap_ro(other)? } catch { _ => return false }
+    defer { std.ReadMap.close(move b) ?? () }
+    same_code(a.view_of(), b.view_of())
+}
+
 /// Compiles what the store has all the same, and says whether it came out as it was kept.
 fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
     let kept = read_result(std.sys.Fs.read_text("${w.s.home}/results/$key") ?? "")
@@ -675,9 +747,24 @@ fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
     if code == REFUSED { return code }
     let other = if code != 0 { "it fails to compile" } else { try { w.differs(kept, w.end(said)?) } catch { _ => "what it made isn't where it said" } }
     // Cargo hears of it only now, for it goes on as soon as it does: what is built on this is proved with what was kept.
+    if code != 0 && ours(code, said) { return REFUSED }
+    // rustc notes other things about a crate when it begins from incremental state, and compiles it to the same code
+    let code_only = !other.is_empty() && code == 0 && w.notes_only(kept, other)
     if code != 0 || w.give(key).is_none() { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(said))? } catch { _ => () } }
-    w.log(if other.is_empty() { "proved" } else { "wrong" }, other, "", since(begun), took)
+    w.log(if other.is_empty() { "proved" } else { if code_only { "alike" } else { "wrong" } }, other, "", since(begun), took)
     code
+}
+
+/// Is what differs only a library and its notes, with the same code in it?
+fn Work.notes_only(w: Work, kept: Option<Result>, other: str) -> bool needs { prebuilt.store.Disk } {
+    let .Some(r) = kept else { return false }
+    let libraries: u64 = 0
+    for name in other.split(", ") {
+        if name.ends_with(".rmeta") { continue }
+        if !name.ends_with(".rlib") { return false }
+        for m in r.made { if m.name == name && same_code_in("${w.c.out_dir}/$name", w.s.find(m.hash, m.len) ?? "") { libraries = libraries + 1 } }
+    }
+    libraries == 1
 }
 
 /// What of a compile isn't as the result says.
