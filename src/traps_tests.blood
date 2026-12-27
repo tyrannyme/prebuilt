@@ -478,6 +478,39 @@ test "alone it takes nothing and keeps nothing, and goes on from the same state"
     }
 }
 
+/// Compiles the library once more, for itself, into folders of its own: the one for the results by the number of an open file.
+const SWAPS: str = r#"#!/bin/bash
+case " $* " in *" --crate-name lib "*) ;; *) exec "$BIN" "$@" ;; esac
+a=(); for x in "$@"; do case "$x" in
+  incremental=*) t=${x#incremental=}; t=${t%/incremental}; x=incremental=$t/swap/known/lib ;;
+  */out) x=/proc/self/fd/77 ;;
+esac; a+=("$x"); done
+mkdir -p $t/swap/out/lib $t/swap/known/lib
+CODE_SWAP=1 RUSTC_BOOTSTRAP=1 "$BIN" "${a[@]}" -Zincremental-info 77<$t/swap/out/lib 2>> $TOLD || exit 1
+exec "$BIN" "$@"
+"#
+
+test "a compile for a running program goes on from its own state, and is nobody else's" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.tree("one", say("file!()"), "")?
+        w.write("swaps.sh", SWAPS)?
+        let _ = sh(w.dir, "chmod +x swaps.sh")?
+        let by = "export BIN=${w.bin} TOLD=${w.dir}/told RUSTC_WRAPPER=${w.dir}/swaps.sh;"
+        assert w.run_with("one", by, "")? == "lib/src/lib.rs"
+        w.write("one/lib/src/lib.rs", "${say("file!()")}pub fn more() -> u32 { 1 }\n")?
+        assert w.run_with("one", by, "")? == "lib/src/lib.rs"
+        let told = std.sys.Fs.read_text("${w.dir}/told")?
+        // it says so when it throws a state away
+        assert told.contains("[incremental]") && !told.contains("ignoring cache")
+        assert sh(w.dir, "ls one/target/debug/swap/out/lib/liblib-*.rlib")?.stdout != ""
+        assert sh(w.dir, "grep -c alone home/log")?.stdout.trim() == "2"
+        assert !sh(w.dir, "cat home/log")?.stdout.contains("open file")
+    }
+}
+
 test "a mistake is told once, and a build folder may be a link to elsewhere" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

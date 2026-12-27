@@ -611,7 +611,7 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, begun: u64) -> u8 needs { All } 
         prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", "", 0, 0)
         return REFUSED
     } }
-    if (env.get("PREBUILT") ?? "") == "alone" { return w.alone(begun) }
+    if prebuilt.call.alone(env) { return w.alone(begun) }
     w.go(begun)
 }
 

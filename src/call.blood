@@ -39,7 +39,7 @@ fn value(argv: Vec<str>, name: str) -> Option<str> {
 fn tagged(dir: str) -> str needs { std.sys.Fs } {
     let at = dir.clone()
     while at != "/" {
-        if prebuilt.store.exists("$at/CACHEDIR.TAG") { return at }
+        if prebuilt.store.exists("$at/CACHEDIR.TAG") || prebuilt.store.exists("$at/.rustc_info.json") { return at }
         at = std.path.parent(at) ?? "/"
     }
     top(dir)
@@ -62,6 +62,9 @@ pub fn top(dir: str) -> str {
 /// The arguments without the width of somebody's terminal, which only breaks the lines of a warning.
 fn plain(argv: Vec<str>) -> Vec<str> { [a.clone() for a in argv if !a.starts_with("--diagnostic-width=")] }
 
+/// Is this compile for one who asked to be left alone with it? A tool that puts new code into a running program says so.
+pub fn alone(env: std.sys.EnvMap) -> bool { (env.get("PREBUILT") ?? "") == "alone" || (env.get("CODE_SWAP") ?? "") == "1" }
+
 /// Reads a call.
 pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.sys.Fs } fails { Not } {
     let .Some(crate_name) = value(argv, "--crate-name") else { fail Not.Asks }
@@ -75,8 +78,8 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.s
     for i in 1..argv.len() {
         let a = argv[i]
         if a == "-" || a.starts_with("@") || a == "-o" { fail Not.Shape { why: "an argument of a kind cargo doesn't use" } }
-        // another wrapper's way to say a folder, that only its own process can follow
-        if a.contains("/proc/self/") { fail Not.Shape { why: "a folder by a number of an open file" } }
+        // another wrapper's way to say a folder: the same words each time, and nothing to know the result by
+        if a.contains("/proc/self/") && !alone(env) { fail Not.Shape { why: "a folder by a number of an open file" } }
         if a.starts_with("--print") { fail Not.Asks }
         if a.ends_with(".rs") && !a.starts_with("-") && source.is_empty() { source = a.clone() }
         if a.starts_with("incremental=") { states = .Some(a[12..a.len()].clone()) }
@@ -89,7 +92,7 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.s
     if source.is_empty() { fail Not.Asks }
     let tests = argv.contains("--test")
     let links = tests || kinds.contains("bin") || kinds.contains("proc-macro") || kinds.contains("dylib") || kinds.contains("staticlib")
-    let target = tagged(out_dir)
+    let target = tagged(if out_dir.starts_with("/proc/self/") { states ?? std.sys.Fs.read_link(out_dir) ?? out_dir } else { out_dir })
     for p in [cwd.clone(), target.clone()] {
         for b in std.bytes.of_str(p) { if b <= ' ' || b == '\\' || b == '"' || b >= 127u8 { fail Not.Shape { why: "a folder with a space or a sign in its name" } } }
     }
