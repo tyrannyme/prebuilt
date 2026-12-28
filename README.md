@@ -59,6 +59,12 @@ prebuilt clean   empties the store
 | `PREBUILT_HOME` | Where the notes are, `~/.cache/prebuilt` unless you say otherwise |
 | `PREBUILT_VIA` | A program to start each compile through, such as a queue. A result from the store doesn't go through it. One that changes the arguments or the variables of a compile makes its result nobody's: put such a program before Prebuilt, as Cargo's wrapper that starts `prebuilt` |
 
+`PREBUILT` with any other word compiles as `off` does, and says so in the log.
+
+## When something is wrong
+
+`PREBUILT=off cargo build` builds without it. [When it misbehaves](docs/trouble.md) says how to switch it off for good, what each message means, how the store repairs itself and where the log is.
+
 ## Build it
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
