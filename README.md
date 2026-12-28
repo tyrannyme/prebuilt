@@ -1,22 +1,80 @@
-# Prebuilt
+<p align="center"><img alt="Prebuilt on a plastic frame of crates, with two already snapped out." src=".github/banner.png" width="1280"></p>
 
-<p>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/written_in-Blood-b3122a.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written_in-Blood-b3122a.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/runs_on-Linux_x86--64-555.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Runs on Linux x86-64" src="https://shieldcn.dev/badge/runs_on-Linux_x86--64-555.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture>
-</p>
+# Prebuilt
 
 Prebuilt compiles a Rust crate once and gives the result to every other checkout on the computer.
 
-Put this in `~/.cargo/config.toml`, or in a project's `.cargo/config.toml`:
+<p align="center">
+  <a href="https://github.com/tyrannyme/prebuilt/actions/workflows/ci.yml"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/github/tyrannyme/prebuilt/ci.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="CI status" src="https://shieldcn.dev/github/tyrannyme/prebuilt/ci.svg?variant=outline&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
+  <a href="https://github.com/anomalyco/blood"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/written%20in-Blood-F81D3B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written%20in-Blood-F81D3B.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
+  <a href="LICENSE"><picture><source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/badge/license-MIT-71717A.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=dark"><img alt="MIT license" src="https://shieldcn.dev/badge/license-MIT-71717A.svg?variant=secondary&amp;size=sm&amp;font=geist&amp;mode=light"></picture></a>
+</p>
+
+It is for whoever has the same project in several folders: a git worktree for each branch, or one for each coding agent. Plain Cargo compiles everything again in each of them. With Prebuilt, the second folder takes what the first one compiled, and compiles only what is different. If you have one checkout of each project, you gain little.
+
+It is free, it runs on your computer, and it never uses the network.
+
+## What it needs
+
+- **Linux 5.3 or newer on x86-64, with glibc 2.34 or newer.** Ubuntu 22.04, Debian 12 and Fedora 35 have that. There is no version for Macs or Windows.
+- **Permission to watch the compiler.** Prebuilt uses `ptrace` and unprivileged user namespaces. Most systems allow both. Ubuntu 23.10 and later don't at first: [one small file](docs/trouble.md#allow-it-on-ubuntu) changes that for Prebuilt alone. Most containers don't either.
+- **Room on the disk.** It keeps up to 30 GB of results on each disk you build on, or as much as you say. On btrfs a result shares its blocks with your `target` folder and takes next to no room there. On ext4 and most others it is a real copy.
+- **A recent Rust.** Its tests pass with Rust 1.100. Older ones probably work, too.
+
+Where something is missing, your builds go on as if Prebuilt weren't there, and `prebuilt` says so.
+
+**It is young.** It was written in December 2026, and one computer has used it for real work so far. A store that gives a wrong result is worse than none, so [try it on your own project](#how-it-knows-that-a-result-fits) with `PREBUILT=prove` before you rely on it, and don't build your releases with it yet.
+
+## Install
+
+```sh
+curl -fsSLO https://github.com/tyrannyme/prebuilt/releases/latest/download/prebuilt-linux-x86_64.tar.gz
+tar -xzf prebuilt-linux-x86_64.tar.gz
+install -Dm755 prebuilt-linux-x86_64/prebuilt ~/.local/bin/prebuilt
+```
+
+Each [release](https://github.com/tyrannyme/prebuilt/releases) has a `checksums.txt` to check your download against.
+
+Then put this in `~/.cargo/config.toml`, or in the `.cargo/config.toml` of one project, with the whole path of your own home folder:
 
 ```toml
 [build]
-rustc-wrapper = "/path/to/prebuilt"
+rustc-wrapper = "/home/you/.local/bin/prebuilt"
 ```
+
+Cargo takes one wrapper, so Prebuilt stands in the place of another one, such as sccache.
 
 Empty the `target` folders you already have, once: a crate that was compiled without Prebuilt has its checkout's path in it, and so everything on top of it would be of use to that checkout alone.
 
 Then build as always. The next worktree, on any branch and in any folder, takes what is already compiled.
+
+To see it work, build a project in two folders:
+
+```sh
+git clone https://github.com/BurntSushi/ripgrep.git one
+git clone one two
+(cd one && cargo build)
+(cd two && cargo build)
+prebuilt
+```
+
+The last command says how much was taken instead of compiled.
+
+## What it saves
+
+A large Rust program that stands on hundreds of outside crates, on a machine with 4 threads and nothing else to do. "First" is a checkout that finds nothing in the store, and "next" is the one after it:
+
+| | First | Next |
+|---|---|---|
+| Everything with all its tests | 9 min 40 s | 17 s |
+| The program, optimized | 5 min 30 s | 10 s |
+| The same after merging newer work | 2 min 52 s | 3 s |
+
+The first checkout pays for it: about a fifth more processor time than plain Cargo in the last row. All the tests together took about 15 GB in the store. On btrfs the next checkout's build folder of 1.9 GB took 41 MB of the disk.
+
+Where many worktrees of it are edited all day, a third of the compiles come from the store. Most of the rest is code that nobody had compiled before.
+
+A checkout still compiles what it changes, and the crates that stand on that.
 
 ## What it does
 
@@ -35,7 +93,20 @@ Two checkouts would still differ by their paths. So the compiler runs in a mount
 
 A crate that bakes its folder in with `env!("CARGO_MANIFEST_DIR")` really is different in each checkout, and so is every crate that uses it. `prebuilt why` names such crates.
 
-`PREBUILT=prove` puts that to the test on your own project: it compiles what the store has, too, and compares the two. A crate can differ without being wrong, because rustc writes slightly other metadata when it starts from incremental state.
+`PREBUILT=prove cargo build` puts all of this to the test on your own project: it compiles what the store has, too, and compares the two. Afterwards `prebuilt` says how many were the same. A crate can differ without being wrong, because rustc writes slightly other metadata when it starts from incremental state.
+
+## When it isn't sure
+
+It compiles. A result is taken only when every question has the same answer as before.
+
+- **What it can't ask again, it doesn't keep.** That is what a macro heard over the network, a file that changed while it was read, or a text that may be a secret from your environment.
+- **When Prebuilt itself breaks or is killed,** Cargo's call starts the compiler as if Prebuilt weren't there.
+- **When a compile fails and the fault could be Prebuilt's,** it compiles again without itself, and Cargo hears that answer.
+- **When a file in the store is damaged,** its hash no longer fits. It is thrown out and compiled anew.
+
+What it can't do is look outside the compiler. A build script runs without it, so Cargo alone decides when to run that again, as always.
+
+One thing looks different: the paths in debug information are relative to the checkout. Start your debugger in the checkout's folder, and it finds the sources.
 
 ## Commands
 
@@ -62,15 +133,39 @@ prebuilt clean   empties the store
 
 ## When something is wrong
 
-`PREBUILT=off cargo build` builds without it. [When it misbehaves](docs/trouble.md) says how to switch it off for good, what each message means, how the store repairs itself and where the log is.
+`PREBUILT=off cargo build` builds without it. [When it misbehaves](docs/trouble.md) says what each message means, how the store repairs itself and where the log is.
 
-## Build it
+## Turn it off, or remove it
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.25.
+To turn it off, delete the `rustc-wrapper` line, or put a `#` before it. Cargo goes on in the same `target` folders, and nothing in them has to go.
+
+To remove it, do that first, for Cargo stops when it can't find the wrapper it is told to use. Then:
 
 ```sh
+prebuilt    # lists its stores
+prebuilt clean
+rm -rf ~/.cache/prebuilt ~/.local/bin/prebuilt
+```
+
+If you built on more than one disk, each other disk has a folder called `.prebuilt`, which the first command names. Delete that too.
+
+## Build it yourself
+
+It is written in [Blood](https://github.com/anomalyco/blood), a language in early pre-alpha. You need Blood 0.0.25, Clang 16 or newer, and Rust with clippy for the tests.
+
+```sh
+git clone https://github.com/tyrannyme/prebuilt.git
+cd prebuilt
 blood build prebuilt.main --release -o out/prebuilt
-blood test
+blood test --timeout=400
 ```
 
 The tests run the real cargo on small workspaces and try to make the store give a wrong result: files that macros read silently, edits in the middle of a compile, compilers that are killed, a damaged store, and long random walks of edits over three checkouts.
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for what fits and the checks to run. Report suspected vulnerabilities as [SECURITY.md](SECURITY.md) describes, not in a public issue.
+
+## Licence
+
+[MIT](LICENSE).

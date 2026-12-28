@@ -108,6 +108,9 @@ fn status(home: str, env: std.sys.EnvMap, ink: Ink) needs { prebuilt.wrap.All } 
         if proved + alike + wrong > 0 { print("  ${std.text.repeat(" ", 15)}${ink.faint("${count(proved)} compiled again and the same${if alike > 0 { ", ${count(alike)} the same code with other notes" } else { "" }}")}${if wrong > 0 { ", ${ink.strong("${count(wrong)} not the same")}" } else { "" }}\n") }
     }
     print("\n")
+    if rows[rows.len() - 1].why == prebuilt.log.SHUT {
+        print("  ${ink.strong("Prebuilt does nothing here")}: ${prebuilt.log.SHUT}. The compiler ran as if it weren't there.\n  What to do: https://github.com/tyrannyme/prebuilt/blob/main/docs/trouble.md\n\n")
+    }
     let most = prebuilt.tidy.limit(env)
     for d in disks(home) {
         print("  ${ink.faint(wide("store", 15))}$d  ${ink.strong(size(prebuilt.tidy.weigh("$d/files") + prebuilt.tidy.weigh("$d/states")))} ${ink.faint("of ${size(most)}")}\n")

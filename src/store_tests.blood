@@ -49,7 +49,7 @@ test "a big thing that saved little goes before the small ones that saved more, 
         std.sys.Fs.make_dir_all("${t.path()}/home")?
         let s = prebuilt.store.open("${t.path()}/home", t.path())?
         let library = fill(s, "library", 100000, 9000)?
-        let program = fill(s, "program", 900000, 60)?
+        let _program = fill(s, "program", 900000, 60)?
         let _ = prebuilt.tidy.tidy(s, 1000000)?
         assert s.find(library, 100000).is_some() && prebuilt.store.exists("${s.home}/results/library")
         assert !prebuilt.store.exists("${s.home}/results/program")

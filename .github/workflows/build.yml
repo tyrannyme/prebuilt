@@ -1,0 +1,53 @@
+# Checks, builds and tries Prebuilt. CI and releases both use this.
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The first keeps it working on older processors, the second on glibc older than 2.36.
+  BLOOD_CPU: generic
+  BLOOD_NO_RELR: 1
+  RUST_VERSION: 1.100.1
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/install-blood.sh
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - run: blood check
+      - run: blood lint
+      - run: blood build prebuilt.main --release -o out/prebuilt
+
+      # The README promises glibc 2.34, which is what Rocky Linux 9 has.
+      - name: Check it starts with glibc 2.34
+        run: |
+          docker run --rm -v "$PWD/out/prebuilt:/prebuilt:ro" rockylinux:9 sh -c 'ldd --version | head -n 1; /prebuilt help' | tee started
+          grep -q "rustc-wrapper" started
+
+      # Ubuntu lets no program have a user namespace unless a profile says so.
+      - run: .github/smoke-test.sh out/prebuilt refused
+      - name: Allow it, as docs/trouble.md says
+        run: |
+          install -Dm755 out/prebuilt ~/.local/bin/prebuilt
+          sed -n '/^abi /,/^}/p' docs/trouble.md | sudo tee /etc/apparmor.d/prebuilt
+          sudo apparmor_parser -r /etc/apparmor.d/prebuilt
+      - run: .github/smoke-test.sh ~/.local/bin/prebuilt
+
+      - name: Allow every program, for the tests
+        run: sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0
+      - run: blood test --timeout=400
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prebuilt-linux-x86_64
+          path: out/prebuilt
+          if-no-files-found: error

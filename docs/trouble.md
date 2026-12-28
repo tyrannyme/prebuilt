@@ -23,10 +23,31 @@ A compile that runs while you switch it off ends as it began. `PREBUILT=off` sti
 | Everything is compiled again and again | `prebuilt why` in that folder. It says for each crate what was different, or why its result wasn't kept |
 | "its checkout's path, which it has baked in" | The crate uses `env!("CARGO_MANIFEST_DIR")` or has its folder in it some other way. It is another crate in each checkout, and so is all that stands on it |
 | "what it is started through changed what was asked" | The program in `PREBUILT_VIA` adds arguments or variables. Start it before Prebuilt |
-| "this system lets nobody watch or mount" | Prebuilt needs user namespaces and `ptrace`. On Ubuntu: `sudo sysctl kernel.apparmor_restrict_unprivileged_userns=0`. Without them the compiler runs as if Prebuilt weren't there |
+| "this system lets nobody watch or mount" | Prebuilt needs user namespaces and `ptrace`. Ubuntu has to [allow it](#allow-it-on-ubuntu). Most containers forbid both. Without them the compiler runs as if Prebuilt weren't there |
 | "PREBUILT has a word that means nothing here" | It is misspelled. The README lists the words |
 | A build stands still | Another checkout may be compiling the same crate, and this one waits for the result: `ps -ef \| grep :watch` shows what is compiled now. When that one ends, or is killed, the wait is over |
 | The disk is full | `PREBUILT_GB=5 prebuilt tidy` makes the store fit in 5 GB now. `prebuilt clean` empties it |
+
+## Allow it on Ubuntu
+
+Since 23.10, Ubuntu lets a program make a user namespace only when an AppArmor profile says so. Put this in `/etc/apparmor.d/prebuilt`:
+
+```
+abi <abi/4.0>,
+include <tunables/global>
+
+profile prebuilt @{HOME}/.local/bin/prebuilt flags=(unconfined) {
+  userns,
+}
+```
+
+Then load it:
+
+```sh
+sudo apparmor_parser -r /etc/apparmor.d/prebuilt
+```
+
+It holds after a restart too, and for Prebuilt alone. If the program is somewhere else, write that path in the profile, and the real one if it is a link. To take the permission back, run `sudo apparmor_parser -R /etc/apparmor.d/prebuilt` and delete the file.
 
 ## How it repairs itself
 

@@ -15,6 +15,9 @@ pub fn write(home: str, tree: str, what: str, how: str, why: str, news: str, spe
     let _ = prebuilt.os.Sys.close(fd)
 }
 
+/// Why a call was left to the compiler on a system that doesn't let this program do its work.
+pub const SHUT: str = "this system lets nobody watch or mount"
+
 fn flat(s: str) -> str { s.replace("\n", " ").replace("\t", " ") }
 
 /// A call: how it went, how long it took cargo and the compiler, why its result wasn't kept, and what was different from

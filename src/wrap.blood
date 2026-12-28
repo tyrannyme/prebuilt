@@ -826,7 +826,7 @@ fn Work.make(w: Work, begun: u64, turn: Turn, lent: Option<str>) -> Answer needs
             if lent is .Some(state) { remove(state) }
             ("failed", why, Answer.Plain)
         },
-        .Unwatched => ("plain", "this system lets nobody watch or mount", Answer.Plain),
+        .Unwatched => ("plain", prebuilt.log.SHUT, Answer.Plain),
     }
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     w.log(how, why, "", since(begun), took)
