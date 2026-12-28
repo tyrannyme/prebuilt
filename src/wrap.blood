@@ -9,9 +9,8 @@ struct Work {
     wish: prebuilt.call.Wish
 }
 
-/// The stored result of a key: what was made, what the compiler said, how long it took, and whether that was without the
-/// incremental state that was asked for, as `PREBUILT=give` does.
-struct Result { made: Vec<prebuilt.store.Made>, said: prebuilt.store.Made, took: u64, bare: bool }
+/// The stored result of a key: what was made, what the compiler said, and how long it took.
+struct Result { made: Vec<prebuilt.store.Made>, said: prebuilt.store.Made, took: u64 }
 
 fn hex_ok(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
 
@@ -20,7 +19,7 @@ fn made_line(m: prebuilt.store.Made) -> str {
 }
 
 fn Result.write(r: Result) -> str {
-    let out = "took ${r.took}\n${if r.bare { "bare\n" } else { "" }}said ${made_line(r.said)}"
+    let out = "took ${r.took}\nsaid ${made_line(r.said)}"
     for m in r.made { out.push(made_line(m)) }
     // the last line, so that nothing but the whole of it is a result
     out.push("whole ${seal(out)}\n")
@@ -46,16 +45,14 @@ fn read_result(text: str) -> Option<Result> {
     let made: Vec<prebuilt.store.Made> = []
     let said: Option<prebuilt.store.Made> = .None
     let took: u64 = 0
-    let bare = false
     for l in body.lines() {
         if l.starts_with("took ") { took = std.num.parse_u64(l[5..l.len()]) ?? 0; continue }
-        if l == "bare" { bare = true; continue }
         if l.starts_with("said ") { said = read_made(l[5..l.len()].clone()); continue }
         let .Some(m) = read_made(l) else { return .None }
         made.push(m)
     }
     let .Some(said) = said else { return .None }
-    .Some(Result { made, said, took, bare })
+    .Some(Result { made, said, took })
 }
 
 /// The files of `dir`, the newest first.
@@ -122,9 +119,8 @@ fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.
 /// a turn only saves work.
 enum Turn { Mine { name: str, fd: i32, waited: bool }, Nobodys }
 
-/// Waits until nobody else compiles what `name` says, and takes the turn. It ends with this process, however that ends. Who is
-/// in no `patient` mood takes it only when it is free.
-fn hold(s: prebuilt.store.Store, name: str, patient: bool) -> Turn needs { prebuilt.store.Disk } {
+/// Waits until nobody else compiles what `name` says, and takes the turn. It ends with this process, however that ends.
+fn hold(s: prebuilt.store.Store, name: str) -> Turn needs { prebuilt.store.Disk } {
     let path = "${s.home}/locks/$name"
     let waited = false
     while true {
@@ -132,7 +128,6 @@ fn hold(s: prebuilt.store.Store, name: str, patient: bool) -> Turn needs { prebu
         if fd < 0 { return .Nobodys }
         // LOCK_EX and LOCK_NB
         let mine = try { let _ = std.os.Libc.flock(fd, 6)?; true } catch { _ => false }
-        if !mine && !patient { let _ = prebuilt.os.Sys.close(fd); return .Nobodys }
         if !mine {
             waited = true
             // so that who holds it doesn't take its time to keep the result
@@ -213,14 +208,12 @@ fn sources(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
 
 // ---- the compile ----
 
-/// How much of what the compiler says cargo hears at once: all, only which file is made, or nothing.
+/// How much of what the compiler says cargo hears at once.
 @derive(Copy, Eq)
-enum Aloud { All, Files, Nothing }
+enum Aloud { All, Nothing }
 
 fn Aloud.tell(a: Aloud, text: str) needs { std.sys.Stdio } {
-    for l in text.lines() {
-        if a == .All || a == .Files && l.contains("\"artifact\":\"") { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str("$l\n"))? } catch { _ => () } }
-    }
+    if a == .All { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () } }
 }
 
 /// Reads what the compiler says as it says it, passes it on in cargo's names, and keeps it.
@@ -249,7 +242,7 @@ fn hear(p: prebuilt.call.Places, fd: i32, aloud: Aloud) -> str needs { std.os.Li
 
 /// Starts the compiler under the watcher and waits for it: how it ended, what it said, and what the report of the watcher
 /// begins with when nobody changed what was asked. PREBUILT_VIA stands before it: a queue that a project has for its big compiles.
-fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str, str)
+fn Work.compile(w: Work, report: str, aloud: Aloud) -> (u8, str, str)
     needs { prebuilt.store.Disk, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } fails { std.os.Errno } {
     let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
     let argv: Vec<str> = []
@@ -262,7 +255,7 @@ fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str, str
     argv.push(if w.c.root.is_some() { w.h.p.at.clone() } else { w.c.cwd.clone() })
     argv.push(w.h.p.to.clone())
     let from = argv.len()
-    for a in if bare { prebuilt.call.bare(w.c.argv) } else { w.c.argv.clone() } { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
+    for a in w.c.argv { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
     if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
     let env = w.h.env.clone()
     if !w.h.p.shared.is_empty() {
@@ -415,12 +408,12 @@ enum Ran {
     Unwatched,
 }
 
-/// Compiles, and says how that went. For a check whatever fails counts for nothing: the compiler itself gets to say it.
-fn Work.ran(w: Work, report: str, aloud: Aloud, bare: bool) -> Ran needs { All } {
-    let (code, said, asks) = try { w.compile(report, aloud, bare)? } catch { std.os.Errno { .. } => return .Unwatched }
+/// Compiles, and says how that went.
+fn Work.ran(w: Work, report: str, aloud: Aloud) -> Ran needs { All } {
+    let (code, said, asks) = try { w.compile(report, aloud)? } catch { std.os.Errno { .. } => return .Unwatched }
     if code == REFUSED { return .Unwatched }
     if code == 0 { return try { Ran.Well { end: w.end(said, asks)? } } catch { _ => .Broke { why: "what it made isn't where it said" } } }
-    if w.wish == .Give || ours(code, said) { return .Broke { why: "it failed, and began again without prebuilt" } }
+    if ours(code, said) { return .Broke { why: "it failed, and began again without prebuilt" } }
     .Mistake { said }
 }
 
@@ -478,7 +471,7 @@ fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) ->
         })
     }
     let words = w.h.p.common(end.said)
-    let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took, bare: w.wish == .Give && w.c.states.is_some() }
+    let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took }
     let key = prebuilt.key.result(w.asked, lines, answers)
     // the result first: a set without one is only a question
     prebuilt.store.put("${w.s.home}/results/$key", r.write())?
@@ -708,14 +701,12 @@ pub fn run(argv: Vec<str>) -> u8 needs { All } {
         return plain(argv, env)
     }
     if wish == .Off { return plain(argv, env) }
-    let whole = found(argv, env)
-    // whatever goes wrong here, a check compiles from nothing
-    let argv = if wish == .Give { prebuilt.call.bare(whole) } else { whole.clone() }
+    let argv = found(argv, env)
     let pid = prebuilt.os.Sys.fork() ?? -1
     if pid == 0 {
         // ended with whoever asked
         let _ = prebuilt.os.Sys.prctl(1, 9, 0, 0, 0) ?? 0
-        prebuilt.os.Sys.leave(attempt(whole, env, wish, begun).code())
+        prebuilt.os.Sys.leave(attempt(argv, env, wish, begun).code())
     }
     if pid < 0 { return plain(argv, env) }
     let status = prebuilt.os.Status { value: 0 }
@@ -740,9 +731,8 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, wish: prebuilt.call.Wish, begun:
     match wish {
         .Off => .Plain,
         .Alone => w.alone(begun),
-        .Give => w.gives(begun),
         // the project's own crates are compiled here whatever the store has. An outside crate is anybody's
-        .Make if w.c.root.is_some() => w.make(begun, hold(w.s, w.guess(), true), w.lend_state()),
+        .Make if w.c.root.is_some() => w.make(begun, hold(w.s, w.guess()), w.lend_state()),
         .Share | .Make | .Prove => w.go(begun),
     }
 }
@@ -752,7 +742,7 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, wish: prebuilt.call.Wish, begun:
 fn Work.alone(w: Work, begun: u64) -> Answer needs { All } {
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let ran = w.ran(report, .All, false)
+    let ran = w.ran(report, .All)
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     match ran {
         .Well { .. } => { w.log("alone", "", "", since(begun), since(from)); .Well },
@@ -812,30 +802,21 @@ fn Work.take(w: Work, begun: u64, waited: bool) -> Option<Answer> needs { All } 
 /// Takes the result, waits for it or makes it.
 fn Work.go(w: Work, begun: u64) -> Answer needs { All } {
     if w.take(begun, false) is .Some(a) { return a }
-    let turn = hold(w.s, w.guess(), true)
+    let turn = hold(w.s, w.guess())
     // whoever compiled it meanwhile has kept it
     if w.take(begun, match turn { .Mine { waited, .. } => waited, .Nobodys => false }) is .Some(a) { turn.release(w.s); return a }
     w.make(begun, turn, w.lend_state())
 }
 
-/// Compiles from nothing, for one who proves what is compiled and takes nobody's word: neither a result nor the compiler's
-/// state, and it waits for nobody. What it made is everybody's.
-fn Work.gives(w: Work, begun: u64) -> Answer needs { All } {
-    if prebuilt.tidy.tight(w.s.disk, 0) || prebuilt.tidy.tight(w.s.home, 0) { return .Plain }
-    w.make(begun, hold(w.s, w.guess(), false), .None)
-}
-
 /// Compiles, and keeps what was made.
 fn Work.make(w: Work, begun: u64, turn: Turn, lent: Option<str>) -> Answer needs { All } {
-    let giving = w.wish == .Give
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let ran = w.ran(report, if giving { .Files } else { .All }, giving)
+    let ran = w.ran(report, .All)
     let took = since(from)
     let how = if lent.is_some() { "lent" } else { "made" }
     let (how, why, answer) = match ran {
         .Well { end } => {
-            if giving { for l in end.said.lines() { if !l.contains("\"artifact\":\"") { Aloud.All.tell(l) } } }
             w.aside(end, report, how, turn, since(begun), took)
             return .Well
         },
@@ -857,16 +838,9 @@ fn Work.make(w: Work, begun: u64, turn: Turn, lent: Option<str>) -> Answer needs
 fn Work.aside(w: Work, end: End, report: str, how: str, turn: Turn, spent: u64, took: u64) needs { All } {
     let side = prebuilt.os.alone([match turn { .Mine { fd, .. } => fd, .Nobodys => -1 }, w.h.k.fd])
     if side == .Caller { return }
-    let room = true
-    if w.wish == .Give {
-        // one after the other, so that each sees what room the last one left. It is held to the end of this process
-        let _ = hold(w.s, "give", side == .Aside)
-        // the room is the check's own first
-        room = !prebuilt.tidy.tight(w.s.disk, end.size())
-    }
     // only a process of its own has the time to wait, and only with the turn it hears that somebody wants it
-    let patient: Option<str> = match turn { .Mine { name, .. } if side == .Aside && w.wish != .Give => .Some(name.clone()), _ => .None }
-    let (why, news) = if room { w.keep_all(end, report, took, patient) } else { ("the disk is nearly full", "") }
+    let patient: Option<str> = match turn { .Mine { name, .. } if side == .Aside => .Some(name.clone()), _ => .None }
+    let (why, news) = w.keep_all(end, report, took, patient)
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     w.log(how, why, news, spent, took)
     turn.release(w.s)
@@ -948,7 +922,7 @@ fn Work.prove(w: Work, key: str, begun: u64) -> Answer needs { All } {
     let kept = read_result(std.sys.Fs.read_text("${w.s.home}/results/$key") ?? "")
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let ran = w.ran(report, .Nothing, match kept { .Some(r) => r.bare, .None => false })
+    let ran = w.ran(report, .Nothing)
     let took = since(from)
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     let (proof, said, answer) = match ran {

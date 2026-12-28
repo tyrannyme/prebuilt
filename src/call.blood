@@ -73,8 +73,6 @@ pub enum Wish {
     Alone,
     /// To have the project's own crates compiled here, and kept.
     Make,
-    /// To have everything compiled from nothing, and kept: the check of a project proves the project.
-    Give,
     /// To have what is kept compiled again, and compared.
     Prove,
 }
@@ -82,21 +80,10 @@ pub enum Wish {
 /// Reads the wish, or none from a word that isn't one: somebody meant something by it, and it may have been to take nothing.
 /// `word` is PREBUILT, and `swap` is CODE_SWAP.
 pub fn wish(word: str, swap: str) -> Option<Wish> {
-    match word { "off" => return .Some(.Off), "give" => return .Some(.Give), "alone" => return .Some(.Alone), _ => () }
+    match word { "off" => return .Some(.Off), "alone" => return .Some(.Alone), _ => () }
     // a tool that puts new code into a running program says so of each compile
     if swap == "1" { return .Some(.Alone) }
     match word { "" => .Some(.Share), "make" => .Some(.Make), "prove" => .Some(.Prove), _ => .None }
-}
-
-/// The arguments without a folder for incremental state: rustc begins from nothing and leaves nothing behind.
-pub fn bare(argv: Vec<str>) -> Vec<str> {
-    let out: Vec<str> = []
-    for a in argv {
-        if a.starts_with("-Cincremental=") { continue }
-        if a.starts_with("incremental=") && out.len() > 0 && out[out.len() - 1] == "-C" { let _ = out.pop() ?? ""; continue }
-        out.push(a.clone())
-    }
-    out
 }
 
 /// Reads a call.

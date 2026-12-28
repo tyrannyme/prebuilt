@@ -121,12 +121,12 @@ test "what rustc notes about a crate is told from its code" {
 }
 
 test "a word in PREBUILT that means nothing is no wish, for it may have been to take nothing" {
-    for w in [("", prebuilt.call.Wish.Share), ("off", .Off), ("alone", .Alone), ("make", .Make), ("give", .Give), ("prove", .Prove)] {
+    for w in [("", prebuilt.call.Wish.Share), ("off", .Off), ("alone", .Alone), ("make", .Make), ("prove", .Prove)] {
         assert prebuilt.call.wish(w.0, "") == .Some(w.1)
     }
-    for w in ["giv", "gives", "Give", "1", "off "] { assert prebuilt.call.wish(w, "").is_none() }
-    // who puts code into a running program is left alone, and a check still gives
-    for w in [("", prebuilt.call.Wish.Alone), ("make", .Alone), ("give", .Give), ("off", .Off)] { assert prebuilt.call.wish(w.0, "1") == .Some(w.1) }
+    for w in ["give", "mak", "Make", "1", "off "] { assert prebuilt.call.wish(w, "").is_none() }
+    // who puts code into a running program is left alone
+    for w in [("", prebuilt.call.Wish.Alone), ("make", .Alone), ("off", .Off)] { assert prebuilt.call.wish(w.0, "1") == .Some(w.1) }
 }
 
 test "only a mistake with a place in the source is the crate's own" {
