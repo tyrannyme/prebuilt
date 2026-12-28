@@ -599,11 +599,19 @@ fn Work.lend_state(w: Work) -> Option<str> needs { prebuilt.store.Disk, std.sys.
 
 // ---- the whole call ----
 
+/// The same call with the whole path of the program. Cargo names the compiler by its path where rustup is, and else by its name.
+fn found(argv: Vec<str>, env: std.sys.EnvMap) -> Vec<str> needs { std.sys.Fs } {
+    let path = if argv[0].contains("/") { "" } else { prebuilt.key.which(argv[0], env) }
+    let out = argv.clone()
+    if !path.is_empty() { out[0] = path }
+    out
+}
+
 /// Runs the compiler as if this program weren't there.
-fn plain(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.ProcSys, std.sys.Stdio } {
+fn plain(argv: Vec<str>, env: std.sys.EnvMap) -> u8 needs { std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
     let all: Vec<str> = []
     if env.get("PREBUILT_VIA") is .Some(via) { if !via.is_empty() { all.push(via) } }
-    for a in argv { all.push(a.clone()) }
+    for a in found(argv, env) { all.push(a.clone()) }
     try { std.sys.exec_replace(all[0], all, env)? } catch {
         std.os.Errno { code } => std.sys.Stdio.eprintln("prebuilt: can't start ${all[0]} (errno $code)")
     }
@@ -700,7 +708,7 @@ pub fn run(argv: Vec<str>) -> u8 needs { All } {
         return plain(argv, env)
     }
     if wish == .Off { return plain(argv, env) }
-    let whole = argv
+    let whole = found(argv, env)
     // whatever goes wrong here, a check compiles from nothing
     let argv = if wish == .Give { prebuilt.call.bare(whole) } else { whole.clone() }
     let pid = prebuilt.os.Sys.fork() ?? -1

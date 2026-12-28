@@ -490,6 +490,23 @@ CODE_SWAP=1 RUSTC_BOOTSTRAP=1 "$BIN" "${a[@]}" -Zincremental-info 77<$t/swap/out
 exec "$BIN" "$@"
 "#
 
+test "a compiler that is called by its name alone is found, with this program and without it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        assert sh(w.dir, "PREBUILT_HOME=${w.dir}/home ${w.bin} rustc -vV")?.stdout.starts_with("rustc 1.")
+        assert sh(w.dir, "PREBUILT=off ${w.bin} rustc -vV")?.stdout.starts_with("rustc 1.")
+        // what it compiles for one, the other has
+        for d in ["one", "two"] {
+            w.write("$d/lib.rs", "pub fn one() -> u32 { 1 }\n")?
+            let o = sh("${w.dir}/$d", "mkdir -p out; touch out/CACHEDIR.TAG; sleep 0.1; PREBUILT_HOME=${w.dir}/home ${w.bin} rustc --crate-name lib --edition=2024 lib.rs --error-format=json --json=artifacts --crate-type lib --emit=dep-info,metadata,link --out-dir ${w.dir}/$d/out")?
+            assert o.status is .Code(0)
+            assert w.how(d, "lib") == (if d == "one" { "made" } else { "hit" })
+        }
+    }
+}
+
 test "a word that means nothing compiles as if this program weren't there" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

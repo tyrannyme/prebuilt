@@ -57,7 +57,7 @@ pub struct Here {
 }
 
 /// Where a program's name leads by the search path.
-fn which(name: str, env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
+pub fn which(name: str, env: std.sys.EnvMap) -> str needs { std.sys.Fs } {
     for d in (env.get("PATH") ?? "").split(":") {
         if !d.is_empty() && prebuilt.store.exists("$d/$name") { return "$d/$name" }
     }
