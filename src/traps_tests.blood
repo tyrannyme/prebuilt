@@ -779,6 +779,110 @@ test "who waits for a compile that is killed makes it itself" {
     }
 }
 
+/// Writes down what the compiler is asked, and starts it.
+const ASKED: str = "#!/bin/bash\necho \"$$*\" >> \"$${0%/*}/told\"\nexec \"$$@\"\n"
+
+/// What a check says before cargo.
+fn World.gives(w: World) -> str { "export PREBUILT=give CARGO_INCREMENTAL=1 PREBUILT_VIA=${w.dir}/via.sh;" }
+
+/// How many files the compiler left for its next time.
+fn World.states(w: World, tree: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    sh(w.dir, "find $tree/target/debug/incremental -type f 2>/dev/null | wc -l")?.stdout.trim()
+}
+
+test "a check that gives compiles everything from nothing, and the others have it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.write(".cargo/config.toml", "[source.crates-io]\nreplace-with = \"near\"\n[source.near]\ndirectory = \"${w.dir}/near\"\n")?
+        w.write("near/low/Cargo.toml", "[package]\nname = \"low\"\nversion = \"1.0.0\"\nedition = \"2024\"\n")?
+        w.write("near/low/.cargo-checksum.json", "{\"files\":{},\"package\":null}")?
+        w.write("near/low/src/lib.rs", "pub fn low() -> u32 { 4 }\n")?
+        w.write("via.sh", ASKED)?
+        let _ = sh(w.dir, "chmod +x via.sh")?
+        for n in ["one", "check", "three", "four"] {
+            w.tree(n, say("low::low() + mac::slow!().len() as u32"), READS)?
+            w.write("$n/lib/Cargo.toml", "[package]\nname = \"lib\"\nedition = \"2024\"\n[dependencies]\nmac = { path = \"../mac\" }\nlow = \"1\"\n")?
+            w.write("$n/lib/secret.txt", "s")?
+        }
+        let crates = ["low", "mac", "lib", "app"]
+        // all of it is in the store, and the compiler's state too
+        assert w.run("one")? == "5"
+        let _ = w.how("one", "app")
+        assert w.run_with("check", w.gives(), "")? == "5"
+        let _ = w.how("check", "app")
+        // what a crate of a registry was compiled in is its own folder, so all are told apart by their order
+        let hows = [r.how.clone() for r in prebuilt.log.read("${w.dir}/home")]
+        assert std.text.join(hows, " ") == "made made made made made made made made"
+        assert sh(w.dir, "grep -c -- --out-dir told")?.stdout.trim() == "4"
+        assert !std.sys.Fs.read_text("${w.dir}/told")?.contains("incremental")
+        assert w.states("check")? == "0"
+        // what it made is what the others get, to the byte
+        assert w.run("three")? == "5"
+        for c in crates { if c != "low" { assert w.took("three", c) } }
+        assert sh(w.dir, "cmp check/target/debug/app three/target/debug/app && echo same")?.stdout.trim() == "same"
+        assert w.run_with("four", "PREBUILT=prove", "")? == "5"
+        for c in crates { if c != "low" { assert "$c ${w.how("four", c)}" == "$c proved" } }
+        // and an edit on top of it is a compile as always
+        w.write("three/lib/src/lib.rs", say("low::low() + mac::slow!().len() as u32 + 1"))?
+        assert w.run("three")? == "6"
+    }
+}
+
+test "a check that can't give is a check all the same" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        w.write("via.sh", ASKED)?
+        w.write("file", "")?
+        let _ = sh(w.dir, "chmod +x via.sh; mkdir shut; chmod 500 shut")?
+        for h in [("a", "${w.dir}/file/home"), ("b", "${w.dir}/shut/home"), ("c", "/proc/home")] {
+            w.tree(h.0, say("7"), "")?
+            assert w.run_with(h.0, "${w.gives()} export PREBUILT_HOME=${h.1};", "")? == "7"
+            assert w.states(h.0)? == "0"
+        }
+        // a mistake is the compiler's to tell, and it does so once
+        w.tree("wrong", say("1 + \"a\""), "")?
+        let o = w.cargo("wrong", w.gives(), "build")?
+        assert o.status is .Code(101)
+        assert o.stderr.split("cannot add").len() == 2
+        assert w.states("wrong")? == "0"
+        assert !std.sys.Fs.read_text("${w.dir}/told")?.contains("incremental")
+        // mended, it is given as if nothing had been
+        w.write("wrong/lib/src/lib.rs", say("8"))?
+        assert w.run_with("wrong", w.gives(), "")? == "8"
+        let _ = w.how("wrong", "app")
+        w.tree("next", say("8"), "")?
+        assert w.run("next")? == "8"
+        for c in ["lib", "app"] { assert w.took("next", c) }
+    }
+}
+
+test "a check that gives waits for nobody, and goes on when this program is killed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        // the macro waits for `go` beside the checkout: the first one's comes only once the check is through
+        for n in ["one", "by/check", "at/killed"] { w.tree(n, say("mac::hang!()"), READS)? }
+        w.write("by/go", "")?
+        w.write("via.sh", ASKED)?
+        let _ = sh(w.dir, "chmod +x via.sh")?
+        let set = "export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin};"
+        let o = sh(w.dir, "$set (cd one; exec cargo run -q) & for i in $$(seq 400); do [ -e slow ] && break; sleep 0.05; done; (cd by/check; ${w.gives()} exec timeout 20 cargo run -q); echo; touch go; wait")?
+        assert o.stdout == "s\n\ns\n"
+        // the one that does the work: its parent is this program, and it isn't the watcher
+        let hit = "for n in $$(pgrep -x $$(basename ${w.bin})); do p=/proc/$$n; up=$$(awk '/^PPid/{print $$2}' $$p/status 2>/dev/null); [ $$p/exe -ef ${w.bin} ] && [ $$p/cwd -ef ${w.dir}/at/killed ] && [ /proc/$$up/exe -ef ${w.bin} ] && ! grep -qa :watch $$p/cmdline && kill -9 $$n && touch ../killed-it; done"
+        let k = sh("${w.dir}/at/killed", "$set ${w.gives()} cargo build -q & b=$$!; for i in $$(seq 400); do [ -e ../slow ] && break; sleep 0.05; done; $hit; touch ../go; wait $$b && target/debug/app")?
+        assert prebuilt.store.exists("${w.dir}/at/killed-it")
+        assert k.stdout.trim() == "s"
+        assert w.states("at/killed")? == "0"
+        assert !std.sys.Fs.read_text("${w.dir}/told")?.contains("incremental")
+    }
+}
+
 /// A checkout as it should be: what each of its parts says.
 struct Tree { a: u64, b: u64, text: u64, wide: bool }
 

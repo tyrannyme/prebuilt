@@ -31,6 +31,9 @@ pub fn room(disk: str, most: u64) -> u64 needs { prebuilt.os.Sys } {
     makes_do(most, r.ours, r.all)
 }
 
+/// Is so little free that nobody should put anything there for others?
+pub fn tight(disk: str) -> bool needs { prebuilt.os.Sys } { room(disk, 2) < 2 }
+
 pub fn makes_do(most: u64, free: u64, all: u64) -> u64 { if free < all / 20 { most / 2 } else { most } }
 
 struct Thing { cost: u64, path: str, hashes: Vec<str>, own: u64, tree: bool }

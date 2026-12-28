@@ -53,6 +53,7 @@ prebuilt clean   empties the store
 | `PREBUILT=off` | Compiles as if Prebuilt weren't there |
 | `PREBUILT=alone` | Compiles in Prebuilt's own way, but takes nothing from the store and keeps nothing in it. For a tool that needs what the compiler leaves behind. `CODE_SWAP=1` says the same |
 | `PREBUILT=make` | Compiles the project's own crates here, whatever the store has, and keeps them for all. For the one folder that others start from |
+| `PREBUILT=give` | Compiles everything from nothing, takes neither results nor compiler state, and keeps what it made for all. For the check of a project, which has to prove what it builds. When something goes wrong, or less than a twentieth of the disk is free, it compiles as if Prebuilt weren't there. Build with `CARGO_INCREMENTAL=1`, or Cargo gives the crates other names than everybody's |
 | `PREBUILT=prove` | Compiles what the store has, too, and compares the two. `prebuilt` says how many were the same |
 | `PREBUILT_GB=30` | How much the store may hold on each disk |
 | `PREBUILT_HOME` | Where the notes are, `~/.cache/prebuilt` unless you say otherwise |

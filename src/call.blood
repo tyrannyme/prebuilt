@@ -62,6 +62,20 @@ pub fn top(dir: str) -> str {
 /// The arguments without the width of somebody's terminal, which only breaks the lines of a warning.
 fn plain(argv: Vec<str>) -> Vec<str> { [a.clone() for a in argv if !a.starts_with("--diagnostic-width=")] }
 
+/// Does whoever asks only give? The check of a project does: it proves the project, so it compiles everything from nothing.
+pub fn gives(env: std.sys.EnvMap) -> bool { (env.get("PREBUILT") ?? "") == "give" }
+
+/// The arguments without a folder for incremental state: rustc begins from nothing and leaves nothing behind.
+pub fn bare(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in argv {
+        if a.starts_with("-Cincremental=") { continue }
+        if a.starts_with("incremental=") && out.len() > 0 && out[out.len() - 1] == "-C" { let _ = out.pop() ?? ""; continue }
+        out.push(a.clone())
+    }
+    out
+}
+
 /// Is this compile for one who asked to be left alone with it? A tool that puts new code into a running program says so.
 pub fn alone(env: std.sys.EnvMap) -> bool { (env.get("PREBUILT") ?? "") == "alone" || (env.get("CODE_SWAP") ?? "") == "1" }
 

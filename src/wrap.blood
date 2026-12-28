@@ -8,8 +8,9 @@ struct Work {
     asked: str
 }
 
-/// The stored result of a key: what was made, what the compiler said, and how long it took.
-struct Result { made: Vec<prebuilt.store.Made>, said: prebuilt.store.Made, took: u64 }
+/// The stored result of a key: what was made, what the compiler said, how long it took, and whether that was without the
+/// incremental state that was asked for, as `PREBUILT=give` does.
+struct Result { made: Vec<prebuilt.store.Made>, said: prebuilt.store.Made, took: u64, bare: bool }
 
 fn hex_ok(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
 
@@ -18,7 +19,7 @@ fn made_line(m: prebuilt.store.Made) -> str {
 }
 
 fn Result.write(r: Result) -> str {
-    let out = "took ${r.took}\nsaid ${made_line(r.said)}"
+    let out = "took ${r.took}\n${if r.bare { "bare\n" } else { "" }}said ${made_line(r.said)}"
     for m in r.made { out.push(made_line(m)) }
     // the last line, so that nothing but the whole of it is a result
     out.push("whole ${seal(out)}\n")
@@ -44,14 +45,16 @@ fn read_result(text: str) -> Option<Result> {
     let made: Vec<prebuilt.store.Made> = []
     let said: Option<prebuilt.store.Made> = .None
     let took: u64 = 0
+    let bare = false
     for l in body.lines() {
         if l.starts_with("took ") { took = std.num.parse_u64(l[5..l.len()]) ?? 0; continue }
+        if l == "bare" { bare = true; continue }
         if l.starts_with("said ") { said = read_made(l[5..l.len()].clone()); continue }
         let .Some(m) = read_made(l) else { return .None }
         made.push(m)
     }
     let .Some(said) = said else { return .None }
-    .Some(Result { made, said, took })
+    .Some(Result { made, said, took, bare })
 }
 
 /// The files of `dir`, the newest first.
@@ -114,8 +117,9 @@ fn Work.give(w: Work, key: str) -> Option<u64> needs { prebuilt.store.Disk, std.
 
 // ---- one compile at a time for the same thing ----
 
-/// Waits until nobody else compiles what `name` says, and holds it. The lock goes with this process, however it ends.
-fn hold(s: prebuilt.store.Store, name: str) -> (i32, bool) needs { prebuilt.store.Disk } {
+/// Waits until nobody else compiles what `name` says, and holds it. The lock goes with this process, however it ends. Who is
+/// in no `patient` mood goes on without it.
+fn hold(s: prebuilt.store.Store, name: str, patient: bool) -> (i32, bool) needs { prebuilt.store.Disk } {
     let path = "${s.home}/locks/$name"
     let waited = false
     while true {
@@ -123,6 +127,7 @@ fn hold(s: prebuilt.store.Store, name: str) -> (i32, bool) needs { prebuilt.stor
         if fd < 0 { return (-1, waited) }
         // LOCK_EX and LOCK_NB
         let mine = try { let _ = std.os.Libc.flock(fd, 6)?; true } catch { _ => false }
+        if !mine && !patient { let _ = prebuilt.os.Sys.close(fd); return (-1, false) }
         if !mine {
             waited = true
             // so that who holds it doesn't take its time to keep the result
@@ -203,8 +208,18 @@ fn sources(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
 
 // ---- the compile ----
 
-/// Reads what the compiler says as it says it, passes it on in cargo's names if `aloud`, and keeps it.
-fn hear(p: prebuilt.call.Places, fd: i32, aloud: bool) -> str needs { std.os.Libc, std.sys.Stdio } {
+/// How much of what the compiler says cargo hears at once: all, only which file is made, or nothing.
+@derive(Copy, Eq)
+enum Aloud { All, Files, Nothing }
+
+fn Aloud.tell(a: Aloud, text: str) needs { std.sys.Stdio } {
+    for l in text.lines() {
+        if a == .All || a == .Files && l.contains("\"artifact\":\"") { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str("$l\n"))? } catch { _ => () } }
+    }
+}
+
+/// Reads what the compiler says as it says it, passes it on in cargo's names, and keeps it.
+fn hear(p: prebuilt.call.Places, fd: i32, aloud: Aloud) -> str needs { std.os.Libc, std.sys.Stdio } {
     let all = ""
     let rest = std.bytes.Bytes.new()
     let buf: Vec<u8> = Vec.filled<u8>(65536, 0u8)
@@ -214,14 +229,14 @@ fn hear(p: prebuilt.call.Places, fd: i32, aloud: bool) -> str needs { std.os.Lib
         rest.push_bytes(buf[0..n.to_u64()])
         if std.bytes.rfind_byte(rest.view_of(), '\n') is .Some(at) {
             let text = p.told(std.text.from_utf8_lossy(rest.view_of()[0..at + 1]))
-            if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () } }
+            aloud.tell(text)
             all.push(text)
             rest.consume(at + 1)
         }
     }
     if rest.len() > 0 {
         let text = p.told(std.text.from_utf8_lossy(rest.view_of()))
-        if aloud { try { std.sys.Stdio.write_err_bytes(std.bytes.of_str(text))? } catch { _ => () } }
+        aloud.tell(text)
         all.push(text)
     }
     all
@@ -229,7 +244,7 @@ fn hear(p: prebuilt.call.Places, fd: i32, aloud: bool) -> str needs { std.os.Lib
 
 /// Starts the compiler under the watcher and waits for it. `via` stands before it: a queue that a project has for its big
 /// compiles.
-fn Work.compile(w: Work, report: str, aloud: bool) -> (u8, str)
+fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str)
     needs { prebuilt.store.Disk, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } fails { std.os.Errno } {
     let me = std.sys.Fs.read_link("/proc/self/exe") ?? ""
     let argv: Vec<str> = []
@@ -241,7 +256,7 @@ fn Work.compile(w: Work, report: str, aloud: bool) -> (u8, str)
     argv.push(w.c.target.clone())
     argv.push(if w.c.root.is_some() { w.h.p.at.clone() } else { w.c.cwd.clone() })
     argv.push(w.h.p.to.clone())
-    for a in w.c.argv { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
+    for a in if bare { prebuilt.call.bare(w.c.argv) } else { w.c.argv.clone() } { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
     if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
     let env = w.h.env.clone()
     if !w.h.p.shared.is_empty() {
@@ -404,7 +419,7 @@ fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) ->
         })
     }
     let words = w.h.p.common(end.said)
-    let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took }
+    let r = Result { made, said: prebuilt.store.Made { name: "-", hash: w.s.keep_text(w.h.k, words)?, len: words.len(), mode: 0, text: true }, took, bare: prebuilt.call.gives(w.h.env) && w.c.states.is_some() }
     let key = prebuilt.key.result(w.asked, lines, answers)
     // the result first: a set without one is only a question
     prebuilt.store.put("${w.s.home}/results/$key", r.write())?
@@ -608,11 +623,14 @@ pub fn run(argv: Vec<str>) -> u8 needs { All } {
     let begun = std.perf.now_ns()
     let env = std.sys.Env.snapshot()
     if (env.get("PREBUILT") ?? "") == "off" { return plain(argv, env) }
+    let whole = argv
+    // whatever goes wrong here, a check compiles from nothing
+    let argv = if prebuilt.call.gives(env) { prebuilt.call.bare(whole) } else { whole.clone() }
     let pid = prebuilt.os.Sys.fork() ?? -1
     if pid == 0 {
         // ended with whoever asked
         let _ = prebuilt.os.Sys.prctl(1, 9, 0, 0, 0) ?? 0
-        prebuilt.os.Sys.leave(match attempt(argv, env, begun) { 0 => WELL, 1 => BADLY, _ => 1i32 })
+        prebuilt.os.Sys.leave(match attempt(whole, env, begun) { 0 => WELL, 1 => BADLY, _ => 1i32 })
     }
     if pid < 0 { return plain(argv, env) }
     let status = prebuilt.os.Status { value: 0 }
@@ -641,6 +659,7 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, begun: u64) -> u8 needs { All } 
         prebuilt.log.write(home(env), cwd, c.crate_name, "plain", "the store can't be written", "", 0, 0)
         return REFUSED
     } }
+    if prebuilt.call.gives(env) { return w.gives(begun) }
     if prebuilt.call.alone(env) { return w.alone(begun) }
     w.go(begun)
 }
@@ -650,7 +669,7 @@ fn attempt(argv: Vec<str>, env: std.sys.EnvMap, begun: u64) -> u8 needs { All } 
 fn Work.alone(w: Work, begun: u64) -> u8 needs { All } {
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report, true)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let (code, said) = try { w.compile(report, .All, false)? } catch { std.os.Errno { .. } => (REFUSED, "") }
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     if code != 0 && ours(code, said) { return REFUSED }
     if code == 0 { try { let _ = w.end(said)? } catch { _ => return REFUSED } }
@@ -712,16 +731,29 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     let make = (w.h.env.get("PREBUILT") ?? "") == "make" && w.c.root.is_some()
     if !make { if w.take(begun, false) is .Some(code) { return code } }
     let guess = w.guess()
-    let (lock, waited) = hold(w.s, guess)
+    let (lock, waited) = hold(w.s, guess, true)
     // whoever compiled it meanwhile has kept it
     if !make { if w.take(begun, waited) is .Some(code) { release(w.s, guess, lock); return code } }
-    let lent = w.lend_state()
+    w.make(begun, guess, lock, w.lend_state(), false)
+}
+
+/// Compiles from nothing, for one who proves what is compiled and takes nobody's word: neither a result nor the compiler's
+/// state, and it waits for nobody. What it made is everybody's. When something fails the compiler itself gets to say so.
+fn Work.gives(w: Work, begun: u64) -> u8 needs { All } {
+    if prebuilt.tidy.tight(w.s.disk) || prebuilt.tidy.tight(w.s.home) { return REFUSED }
+    let guess = w.guess()
+    let (lock, _) = hold(w.s, guess, false)
+    w.make(begun, guess, lock, .None, true)
+}
+
+/// Compiles, and keeps what was made.
+fn Work.make(w: Work, begun: u64, guess: str, lock: i32, lent: Option<str>, giving: bool) -> u8 needs { All } {
     let how = if lent.is_some() { "lent" } else { "made" }
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report, true)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let (code, said) = try { w.compile(report, if giving { .Files } else { .All }, giving)? } catch { std.os.Errno { .. } => (REFUSED, "") }
     let took = since(from)
-    let again = code != 0 && ours(code, said)
+    let again = code != 0 && (giving || ours(code, said))
     let why = if code == REFUSED { "this system lets nobody watch or mount" } else { if code != 0 { "it failed" } else { "" } }
     if again && code != REFUSED {
         why = "it failed, and began again without prebuilt"
@@ -730,13 +762,14 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
     }
     let end = End { said: "", files: [], deps_path: "", deps: "" }
     if why.is_empty() { try { end = w.end(said)? } catch { _ => { why = "what it made isn't where it said"; again = true } } }
+    if giving && why.is_empty() { for l in said.lines() { if !l.contains("\"artifact\":\"") { Aloud.All.tell(l) } } }
     let spent = since(begun)
     // cargo goes on with what was made while this is kept: a disk that shares blocks writes them out first
     let child: Option<bool> = if why.is_empty() { prebuilt.os.alone([lock, w.h.k.fd]) } else { .None }
     if child == .Some(false) { return code }
     let news = ""
     if why.is_empty() {
-        let (not, new) = w.keep_all(end, report, took, if child == .Some(true) { .Some(guess.clone()) } else { .None })
+        let (not, new) = w.keep_all(end, report, took, if child == .Some(true) && !giving { .Some(guess.clone()) } else { .None })
         why = not
         news = new
     }
@@ -814,7 +847,7 @@ fn Work.prove(w: Work, key: str, begun: u64) -> u8 needs { All } {
     let kept = read_result(std.sys.Fs.read_text("${w.s.home}/results/$key") ?? "")
     let report = prebuilt.store.temp("${w.s.home}/locks/report")
     let from = std.perf.now_ns()
-    let (code, said) = try { w.compile(report, false)? } catch { std.os.Errno { .. } => (REFUSED, "") }
+    let (code, said) = try { w.compile(report, .Nothing, match kept { .Some(r) => r.bare, .None => false })? } catch { std.os.Errno { .. } => (REFUSED, "") }
     let took = since(from)
     std.os.unlink_bytes_quiet(std.bytes.of_str(report))
     if code == REFUSED { return code }
