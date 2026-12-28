@@ -24,9 +24,9 @@ fn World.write(w: World, path: str, text: str) needs { std.sys.Fs } fails { std.
     std.sys.write_text(to, text)?
 }
 
-/// Runs cargo in a checkout with this program between it and rustc.
+/// Runs cargo in a checkout with this program between it and rustc. A CI server may turn incremental state off.
 fn World.cargo(w: World, tree: str, before: str, what: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    sh("${w.dir}/$tree", "unset CARGO_TARGET_DIR RUSTFLAGS; export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin} CARGO_NET_OFFLINE=true; $before cargo $what")?
+    sh("${w.dir}/$tree", "unset CARGO_TARGET_DIR RUSTFLAGS CI CARGO_INCREMENTAL; export PREBUILT_HOME=${w.dir}/home RUSTC_WRAPPER=${w.bin} CARGO_NET_OFFLINE=true; $before cargo $what")?
 }
 
 /// Builds and runs a checkout's program, and says what it printed, or what cargo said.
@@ -486,7 +486,7 @@ const SWAPS: str = r#"#!/bin/bash
 case " $* " in *" --crate-name lib "*) ;; *) exec "$BIN" "$@" ;; esac
 a=(); for x in "$@"; do case "$x" in
   incremental=*) t=${x#incremental=}; t=${t%/incremental}; x=incremental=$t/swap/known/lib ;;
-  */out) x=/proc/self/fd/77 ;;
+  */out | /*/deps) x=/proc/self/fd/77 ;;
 esac; a+=("$x"); done
 mkdir -p $t/swap/out/lib $t/swap/known/lib
 CODE_SWAP=1 RUSTC_BOOTSTRAP=1 "$BIN" "${a[@]}" -Zincremental-info 77<$t/swap/out/lib 2>> $TOLD || exit 1

@@ -19,7 +19,7 @@ It is free, it runs on your computer, and it never uses the network.
 - **Linux 5.3 or newer on x86-64, with glibc 2.34 or newer.** Ubuntu 22.04, Debian 12 and Fedora 35 have that. There is no version for Macs or Windows.
 - **Permission to watch the compiler.** Prebuilt uses `ptrace` and unprivileged user namespaces. Most systems allow both. Ubuntu 23.10 and later don't at first: [one small file](docs/trouble.md#allow-it-on-ubuntu) changes that for Prebuilt alone. Most containers don't either.
 - **Room on the disk.** It keeps up to 30 GB of results on each disk you build on, or as much as you say. On btrfs a result shares its blocks with your `target` folder and takes next to no room there. On ext4 and most others it is a real copy.
-- **A recent Rust.** Its tests pass with Rust 1.100. Older ones probably work, too.
+- **A recent Rust.** Its tests pass with Rust 1.89, 1.97 and 1.100.
 
 Where something is missing, your builds go on as if Prebuilt weren't there, and `prebuilt` says so.
 
