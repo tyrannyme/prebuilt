@@ -87,8 +87,8 @@ pub fn answer(h: Here, line: str) -> str needs { prebuilt.store.Disk, std.sys.Cl
         },
         'D' => listing(about),
         'P' => h.p.common(which(about, h.env)),
-        // as the compiler gets it: a checkout's own folder, where it is baked in, makes a result of that checkout alone
-        // as the compiler gets it, where the build script's folder is the one that is shared
+        // as the compiler gets it: a checkout's own folder makes a result of that checkout alone, and the build script's is the
+        // one that is shared
         // by its hash: a variable may hold a secret, and this is written down
         'E' => match h.env.get(about) { .Some(v) => prebuilt.store.hex(std.hash.blake3(prebuilt.call.swap(v, h.p.out, h.p.shared))), .None => "-" },
         // a result that says where it was made is of that place alone

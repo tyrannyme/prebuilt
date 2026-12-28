@@ -50,16 +50,20 @@ pub fn cstr(s: str) -> Vec<u8> {
     v
 }
 
-/// Goes on alone: the caller returns to cargo, and what runs in the child holds nothing cargo waits for but `spared`.
-/// Says whether this is the child, or none when there can't be one.
-pub fn alone(spared: [i32]) -> Option<bool> needs { Sys, std.os.Libc } {
+/// Where a process finds itself after it wanted to split in two.
+@derive(Copy, Eq)
+pub enum Side { Caller, Aside, Whole }
+
+/// Goes on aside: the caller returns to cargo, and the other holds nothing cargo waits for but `spared`. Still whole, it
+/// has to do both itself.
+pub fn alone(spared: [i32]) -> Side needs { Sys, std.os.Libc } {
     let pid = Sys.fork() ?? -1
-    if pid < 0 { return .None }
-    if pid > 0 { return .Some(false) }
+    if pid < 0 { return .Whole }
+    if pid > 0 { return .Caller }
     let _ = Sys.setsid()
     let _ = Sys.nice(10)
     for fd in 0i32..1024i32 { if !spared.any(|s| s == fd) { let _ = Sys.close(fd) } }
     // the first three stay taken, so that no word of ours lands in a file that is opened next
     for _ in 0..3 { let _ = std.os.Libc.open("/dev/null", 2, 0u32) ?? -1 }
-    .Some(true)
+    .Aside
 }

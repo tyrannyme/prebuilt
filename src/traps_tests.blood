@@ -490,6 +490,22 @@ CODE_SWAP=1 RUSTC_BOOTSTRAP=1 "$BIN" "${a[@]}" -Zincremental-info 77<$t/swap/out
 exec "$BIN" "$@"
 "#
 
+test "a word that means nothing compiles as if this program weren't there" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        for d in ["one", "two", "three"] { w.tree(d, say("1"), "")? }
+        assert w.run("one")? == "1"
+        assert w.how("one", "lib") == "made"
+        assert w.run_with("two", "PREBUILT=gives", "")? == "1"
+        assert w.how("two", "lib") == "nothing"
+        assert sh(w.dir, "grep -q 'a word that means nothing' home/log")?.status is .Code(0)
+        assert w.run("three")? == "1"
+        assert w.took("three", "lib")
+    }
+}
+
 test "a compile for a running program goes on from its own state, and is nobody else's" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("prebuilt")?

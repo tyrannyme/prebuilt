@@ -15,7 +15,7 @@ pub fn now_and_then(s: prebuilt.store.Store) needs { prebuilt.wrap.All } {
     let last = try { std.sys.Fs.stat(stamp)?.modified.ns } catch { _ => 0 }
     if now - last < EVERY { return }
     try { prebuilt.store.put(stamp, "")? } catch { _ => return }
-    if !(prebuilt.os.alone([]) ?? false) { return }
+    if prebuilt.os.alone([]) != .Aside { return }
     let _ = tidy(s, room(s.disk, limit(std.sys.Env.snapshot()))) ?? 0
     prebuilt.os.Sys.leave(0)
 }
@@ -47,8 +47,8 @@ pub fn makes_do(most: u64, free: u64, all: u64) -> u64 { if free < all / 20 { mo
 
 struct Thing { cost: u64, path: str, hashes: Vec<str>, own: u64, tree: bool }
 
-/// What it costs to keep a thing: its bytes for each millisecond that it saves, more the longer nobody wanted it. By age alone
-/// a few linked programs push out hundreds of small libraries that took longer to compile and that every build needs.
+/// What it costs to keep a thing: its bytes for each millisecond that it saves, more the longer nobody wanted it. So hundreds
+/// of small libraries that every build needs stay before a few linked programs that are made in no time.
 pub fn cost(age: i64, bytes: u64, took: u64) -> u64 {
     // what was wanted just now is all of one age
     let minutes = (if age < 0 { 0i64 } else { age } / 60000000000).to_u64() + 10

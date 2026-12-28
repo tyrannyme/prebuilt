@@ -17,6 +17,7 @@ To use it, put this in ~/.cargo/config.toml or a project's .cargo/config.toml:
 PREBUILT=off       compiles as if it weren't there
 PREBUILT=alone     compiles in its own way, but takes nothing and keeps nothing
 PREBUILT=make      compiles the project's own crates here, whatever the store has, and keeps them for all
+PREBUILT=give      compiles everything from nothing, takes nothing, and keeps it for all
 PREBUILT=prove     compiles what the store has, too, and compares the two
 PREBUILT_GB=30     how much the store may hold on each disk
 PREBUILT_HOME      where the notes are, ~/.cache/prebuilt
@@ -128,12 +129,12 @@ fn why(home: str, what: str, ink: Ink) needs { prebuilt.wrap.All } {
     let from = if found.len() > 15 { found.len() - 15 } else { 0 }
     for r in found[from..found.len()] {
         let reason = if !r.news.is_empty() { r.news.clone() } else { "nothing like it was kept" }
-        if r.how == "failed" { reason = "it failed" }
+        if r.how == "failed" || r.how == "plain" { reason = r.why.clone() }
         if r.how == "wrong" { reason = "not as it was kept: ${r.why}" }
         print("  ${ink.strong(wide(r.what, 24))} ${right(time(r.took), 12)}  $reason\n")
         if !what.is_empty() { print("  ${ink.faint("${std.text.repeat(" ", 39)}in ${r.tree}")}\n") }
         if r.how == "lent" { print("  ${ink.faint("${std.text.repeat(" ", 39)}began from another checkout's state")}\n") }
-        if !r.why.is_empty() && r.how != "failed" && r.how != "wrong" { print("  ${ink.faint("${std.text.repeat(" ", 39)}not kept: ${r.why}")}\n") }
+        if !r.why.is_empty() && r.how != "failed" && r.how != "plain" && r.how != "wrong" { print("  ${ink.faint("${std.text.repeat(" ", 39)}not kept: ${r.why}")}\n") }
     }
 }
 

@@ -62,8 +62,31 @@ pub fn top(dir: str) -> str {
 /// The arguments without the width of somebody's terminal, which only breaks the lines of a warning.
 fn plain(argv: Vec<str>) -> Vec<str> { [a.clone() for a in argv if !a.starts_with("--diagnostic-width=")] }
 
-/// Does whoever asks only give? The check of a project does: it proves the project, so it compiles everything from nothing.
-pub fn gives(env: std.sys.EnvMap) -> bool { (env.get("PREBUILT") ?? "") == "give" }
+/// What whoever builds wants of this program.
+@derive(Copy, Eq)
+pub enum Wish {
+    /// To take what is kept, and to keep what is made.
+    Share,
+    /// The compiler, as if this program weren't there.
+    Off,
+    /// To be left alone: nothing is taken, and nothing kept.
+    Alone,
+    /// To have the project's own crates compiled here, and kept.
+    Make,
+    /// To have everything compiled from nothing, and kept: the check of a project proves the project.
+    Give,
+    /// To have what is kept compiled again, and compared.
+    Prove,
+}
+
+/// Reads the wish, or none from a word that isn't one: somebody meant something by it, and it may have been to take nothing.
+/// `word` is PREBUILT, and `swap` is CODE_SWAP.
+pub fn wish(word: str, swap: str) -> Option<Wish> {
+    match word { "off" => return .Some(.Off), "give" => return .Some(.Give), "alone" => return .Some(.Alone), _ => () }
+    // a tool that puts new code into a running program says so of each compile
+    if swap == "1" { return .Some(.Alone) }
+    match word { "" => .Some(.Share), "make" => .Some(.Make), "prove" => .Some(.Prove), _ => .None }
+}
 
 /// The arguments without a folder for incremental state: rustc begins from nothing and leaves nothing behind.
 pub fn bare(argv: Vec<str>) -> Vec<str> {
@@ -76,11 +99,8 @@ pub fn bare(argv: Vec<str>) -> Vec<str> {
     out
 }
 
-/// Is this compile for one who asked to be left alone with it? A tool that puts new code into a running program says so.
-pub fn alone(env: std.sys.EnvMap) -> bool { (env.get("PREBUILT") ?? "") == "alone" || (env.get("CODE_SWAP") ?? "") == "1" }
-
 /// Reads a call.
-pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.sys.Fs } fails { Not } {
+pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap, wish: Wish) -> Call needs { std.sys.Fs } fails { Not } {
     let .Some(crate_name) = value(argv, "--crate-name") else { fail Not.Asks }
     let .Some(out_dir) = value(argv, "--out-dir") else { fail Not.Asks }
     if crate_name == "___" || !argv.contains("--error-format=json") { fail Not.Asks }
@@ -93,7 +113,7 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap) -> Call needs { std.s
         let a = argv[i]
         if a == "-" || a.starts_with("@") || a == "-o" { fail Not.Shape { why: "an argument of a kind cargo doesn't use" } }
         // another wrapper's way to say a folder: the same words each time, and nothing to know the result by
-        if a.contains("/proc/self/") && !alone(env) { fail Not.Shape { why: "a folder by a number of an open file" } }
+        if a.contains("/proc/self/") && wish != .Alone { fail Not.Shape { why: "a folder by a number of an open file" } }
         if a.starts_with("--print") { fail Not.Asks }
         if a.ends_with(".rs") && !a.starts_with("-") && source.is_empty() { source = a.clone() }
         if a.starts_with("incremental=") { states = .Some(a[12..a.len()].clone()) }
