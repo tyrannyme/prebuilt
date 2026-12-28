@@ -90,9 +90,9 @@ fn member(name: str, body: str) -> str {
 }
 
 test "a build folder without cargo's tag is known by its shape" {
-    assert prebuilt.call.top("/a/build/x/target/quick/build/lib/00ff/out") == "/a/build/x/target"
-    assert prebuilt.call.top("/a/target/x86_64-pc-windows-gnu/release/build/lib/00ff/out") == "/a/target"
-    assert prebuilt.call.top("/a/elsewhere") == "/a/elsewhere"
+    assert prebuilt.call.top("/a/build/x/target/quick/build/lib/00ff/out", "") == "/a/build/x/target"
+    assert prebuilt.call.top("/a/target/x86_64-pc-windows-gnu/release/build/lib/00ff/out", "x86_64-pc-windows-gnu") == "/a/target"
+    assert prebuilt.call.top("/a/elsewhere", "") == "/a/elsewhere"
 }
 
 test "what rustc notes about a crate is told from its code" {

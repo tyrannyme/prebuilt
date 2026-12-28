@@ -158,12 +158,15 @@ test "a crate from a registry is not compiled again for another folder" {
         for n in ["one", "some/where/two"] {
             w.tree(n, say("high::high()"), "")?
             w.write("$n/lib/Cargo.toml", "[package]\nname = \"lib\"\nedition = \"2024\"\n[dependencies]\nhigh = \"1\"\n")?
-            assert w.run(n)? == "5"
-            let _ = w.how(n, "app")
+            // for this machine as such, and for a machine by its name, which has a folder of its own in the build folder
+            for a in ["", "--target x86_64-unknown-linux-gnu"] {
+                assert w.run_with(n, "", a)? == "5"
+                let _ = w.how(n, "app")
+            }
         }
-        // low, high, lib and app, for each of them
+        // low, high, lib and app, for each of them and each machine
         let hows = [r.how.clone() for r in prebuilt.log.read("${w.dir}/home")]
-        assert std.text.join(hows, " ") == "made made made made hit hit hit hit"
+        assert std.text.join(hows, " ") == "made made made made made made made made hit hit hit hit hit hit hit hit"
     }
 }
 

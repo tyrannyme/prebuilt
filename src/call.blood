@@ -35,28 +35,28 @@ fn value(argv: Vec<str>, name: str) -> Option<str> {
     .None
 }
 
-/// The folder above the build's files with cargo's tag in it.
-fn tagged(dir: str) -> str needs { std.sys.Fs } {
+/// The folder above the build's files with cargo's tag in it. `triple` is the machine that was asked for by name, if any.
+fn tagged(dir: str, triple: str) -> str needs { std.sys.Fs } {
     let at = dir.clone()
     while at != "/" {
-        if prebuilt.store.exists("$at/CACHEDIR.TAG") || prebuilt.store.exists("$at/.rustc_info.json") { return at }
+        if prebuilt.store.exists("$at/CACHEDIR.TAG") || prebuilt.store.exists("$at/.rustc_info.json") { return whole(at, triple) }
         at = std.path.parent(at) ?? "/"
     }
-    top(dir)
+    top(dir, triple)
 }
 
 /// The build folder by the shape of what cargo makes in it, for one that cargo found there has no tag:
-/// `target/PROFILE/build/CRATE/HASH/out`, and `target/TRIPLE/PROFILE/...` for another machine.
-pub fn top(dir: str) -> str {
+/// `target/PROFILE/build/CRATE/HASH/out`, and `target/TRIPLE/PROFILE/...` for a machine that was asked for.
+pub fn top(dir: str, triple: str) -> str {
     let end = dir.rfind("/build/") ?? 0
     if end == 0 { return dir.clone() }
-    let profile = dir[0..end].clone()
-    let up = std.path.parent(profile) ?? dir
-    let name = std.path.file_name(up) ?? ""
-    for arch in ["x86_64-", "aarch64-", "i686-", "armv7", "riscv64", "wasm32-"] {
-        if name.starts_with(arch) { return std.path.parent(up) ?? up }
-    }
-    up
+    whole(std.path.parent(dir[0..end].clone()) ?? dir, triple)
+}
+
+/// What is made for a machine that was asked for has a folder of its own in the build folder, with a tag of its own, and its
+/// macros and build scripts are outside that.
+fn whole(at: str, triple: str) -> str {
+    if !triple.is_empty() && (std.path.file_name(at) ?? "") == triple { std.path.parent(at) ?? at } else { at.clone() }
 }
 
 /// The arguments without the width of somebody's terminal, which only breaks the lines of a warning.
@@ -126,7 +126,9 @@ pub fn read(argv: Vec<str>, cwd: str, env: std.sys.EnvMap, wish: Wish) -> Call n
     if source.is_empty() { fail Not.Asks }
     let tests = argv.contains("--test")
     let links = tests || kinds.contains("bin") || kinds.contains("proc-macro") || kinds.contains("dylib") || kinds.contains("staticlib")
-    let target = tagged(if out_dir.starts_with("/proc/self/") { states ?? std.sys.Fs.read_link(out_dir) ?? out_dir } else { out_dir })
+    // it is a name, or a file that describes the machine
+    let triple = (std.path.file_name(value(argv, "--target") ?? "") ?? "").replace(".json", "")
+    let target = tagged(if out_dir.starts_with("/proc/self/") { states ?? std.sys.Fs.read_link(out_dir) ?? out_dir } else { out_dir }, triple)
     for p in [cwd.clone(), target.clone()] {
         for b in std.bytes.of_str(p) { if b <= ' ' || b == '\\' || b == '"' || b >= 127u8 { fail Not.Shape { why: "a folder with a space or a sign in its name" } } }
     }
