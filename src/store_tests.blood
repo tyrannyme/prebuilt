@@ -56,6 +56,21 @@ test "a big thing that saved little goes before the small ones that saved more, 
     }
 }
 
+test "a small library that is made in no time stays before a program that took longer, for others stand on it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, prebuilt.os.Sys } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all("${t.path()}/home")?
+        let s = prebuilt.store.open("${t.path()}/home", t.path())?
+        for n in ["libwords.so", "libwords.rmeta", "libwords.rlib"] { let _ = fill(s, n, 200000, 9000)? }
+        let program = fill(s, "words", 200000, 0)?
+        prebuilt.store.put("${s.home}/results/words", "took 900\nF $program 200000 420 words\n")?
+        let _ = prebuilt.tidy.tidy(s, 800000)?
+        for n in ["libwords.so", "libwords.rmeta", "libwords.rlib"] { assert prebuilt.store.exists("${s.home}/results/$n") }
+        assert !prebuilt.store.exists("${s.home}/results/words")
+    }
+}
+
 test "what costs most to keep is large, saves little, or is wanted by nobody" {
     let hour: i64 = 3600000000000
     assert prebuilt.tidy.cost(0, 1000000, 1000) < prebuilt.tidy.cost(hour, 1000000, 1000)

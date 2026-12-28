@@ -5,6 +5,9 @@ namespace prebuilt.tidy
 const MOST: u64 = 30
 /// One build of a big project keeps a gigabyte a minute.
 const EVERY: i64 = 120000000000
+/// Milliseconds that a library saves beside its own compile. Made anew it may come out with other bytes, and then all that
+/// stands on it is made anew too: a macro of half a second took a whole program with it.
+const STOOD_ON: u64 = 20000
 const HOUR: i64 = 3600000000000
 const MONTH: i64 = 2592000000000000
 
@@ -45,9 +48,12 @@ pub fn tight(disk: str, bytes: u64) -> bool needs { prebuilt.os.Sys } {
 
 pub fn makes_do(most: u64, free: u64, all: u64) -> u64 { if free < all / 20 { most / 2 } else { most } }
 
+/// Is it a file that other crates are compiled with, and not one that only runs?
+fn library(name: str) -> bool { name.ends_with(".rmeta") || name.ends_with(".rlib") || name.ends_with(".so") }
+
 struct Thing { cost: u64, path: str, hashes: Vec<str>, own: u64, tree: bool }
 
-/// What it costs to keep a thing: its bytes for each millisecond that it saves, more the longer nobody wanted it. So hundreds
+/// What it costs to keep a thing: its bytes for each of the `took` milliseconds that it saves, more the longer nobody wanted it. So hundreds
 /// of small libraries that every build needs stay before a few linked programs that are made in no time.
 pub fn cost(age: i64, bytes: u64, took: u64) -> u64 {
     // what was wanted just now is all of one age
@@ -105,6 +111,8 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
         let text = std.sys.Fs.read_text(path) ?? ""
         let hashes: Vec<str> = []
         let size: u64 = 0
+        let took = number(text, "took ")
+        if text.lines().any({ l => library(l) }) { took = took + STOOD_ON }
         for l in text.lines() {
             for w in l.split(" ") {
                 if w.len() != 64 { continue }
@@ -112,7 +120,7 @@ pub fn tidy(s: prebuilt.store.Store, most: u64) -> u64 needs { prebuilt.store.Di
                 if files.lookup(w) is .Some(f) { size = size + f.0 }
             }
         }
-        things.push(Thing { cost: cost(now - st.modified.ns, size, number(text, "took ")), path, hashes, own: 0, tree: false })
+        things.push(Thing { cost: cost(now - st.modified.ns, size, took), path, hashes, own: 0, tree: false })
     }
     // what a compile that was killed left; nobody waits for a day
     for l in std.sys.Fs.list("${s.home}/locks")? {
