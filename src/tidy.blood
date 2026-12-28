@@ -26,13 +26,22 @@ pub fn limit(env: std.sys.EnvMap) -> u64 {
 
 /// What the store may take now: half as much on a disk with less than a twentieth free, for others need it more.
 pub fn room(disk: str, most: u64) -> u64 needs { prebuilt.os.Sys } {
-    let r = prebuilt.os.Room { block: 0, part: 0, all: 0, free: 0, ours: 0, rest: [0u64; 9] }
-    let _ = prebuilt.os.Sys.statvfs(prebuilt.os.cstr(disk), mut r) ?? 0
+    let r = free(disk)
     makes_do(most, r.ours, r.all)
 }
 
-/// Is so little free that nobody should put anything there for others?
-pub fn tight(disk: str) -> bool needs { prebuilt.os.Sys } { room(disk, 2) < 2 }
+fn free(disk: str) -> prebuilt.os.Room needs { prebuilt.os.Sys } {
+    let r = prebuilt.os.Room { block: 0, part: 0, all: 0, free: 0, ours: 0, rest: [0u64; 9] }
+    let _ = prebuilt.os.Sys.statvfs(prebuilt.os.cstr(disk), mut r) ?? 0
+    r
+}
+
+/// Would less than a twentieth be free with so many bytes more, so that nobody should put them there for others?
+pub fn tight(disk: str, bytes: u64) -> bool needs { prebuilt.os.Sys } {
+    let r = free(disk)
+    let unit = if r.part > 0 { r.part } else { 1 }
+    r.ours < r.all / 20 + bytes / unit
+}
 
 pub fn makes_do(most: u64, free: u64, all: u64) -> u64 { if free < all / 20 { most / 2 } else { most } }
 

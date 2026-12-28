@@ -883,6 +883,35 @@ test "a check that gives waits for nobody, and goes on when this program is kill
     }
 }
 
+test "what a queue adds to a compile makes the result nobody's, and before this program it counts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("prebuilt")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let w = World.new(t.path())?
+        let lib = say("(option_env!(\"MY_THING\").unwrap_or(\"none\"), cfg!(more))").replace("{}", "{:?}")
+        // each does something else to the library alone
+        w.write("cfg.sh", "#!/bin/bash\n[ \"$$CARGO_PKG_NAME\" = lib ] && set -- \"$$@\" --cfg=more\nexec \"$$@\"\n")?
+        w.write("var.sh", "#!/bin/bash\n[ \"$$CARGO_PKG_NAME\" = lib ] && export MY_THING=some\nexec \"$$@\"\n")?
+        w.write("same.sh", "#!/bin/bash\nexec nice -n 1 \"$$@\"\n")?
+        w.write("before.sh", "#!/bin/bash\nexec ${w.dir}/cfg.sh ${w.bin} \"$$@\"\n")?
+        let _ = sh(w.dir, "chmod +x *.sh")?
+        for n in ["one", "two", "three", "four", "five", "six"] { w.tree(n, lib, "")? }
+        assert w.run_with("one", "export PREBUILT_VIA=${w.dir}/cfg.sh;", "")? == "(\"none\", true)"
+        assert w.how("one", "lib") == "made: what it is started through changed what was asked"
+        assert w.run_with("two", "export PREBUILT_VIA=${w.dir}/var.sh;", "")? == "(\"some\", false)"
+        assert w.how("two", "lib") == "made: what it is started through changed what was asked"
+        // a queue that only waits is one
+        assert w.run_with("three", "export PREBUILT_VIA=${w.dir}/same.sh;", "")? == "(\"none\", false)"
+        assert w.how("three", "lib") == "made"
+        assert w.run("four")? == "(\"none\", false)"
+        assert w.took("four", "lib")
+        assert w.run_with("five", "export RUSTC_WRAPPER=${w.dir}/before.sh;", "")? == "(\"none\", true)"
+        assert w.how("five", "lib") == "made"
+        assert w.run_with("six", "export RUSTC_WRAPPER=${w.dir}/before.sh;", "")? == "(\"none\", true)"
+        assert w.took("six", "lib")
+    }
+}
+
 /// A checkout as it should be: what each of its parts says.
 struct Tree { a: u64, b: u64, text: u64, wide: bool }
 

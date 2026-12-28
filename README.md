@@ -57,7 +57,7 @@ prebuilt clean   empties the store
 | `PREBUILT=prove` | Compiles what the store has, too, and compares the two. `prebuilt` says how many were the same |
 | `PREBUILT_GB=30` | How much the store may hold on each disk |
 | `PREBUILT_HOME` | Where the notes are, `~/.cache/prebuilt` unless you say otherwise |
-| `PREBUILT_VIA` | A program to start each compile through, such as a queue. A result from the store doesn't go through it |
+| `PREBUILT_VIA` | A program to start each compile through, such as a queue. A result from the store doesn't go through it. One that changes the arguments or the variables of a compile makes its result nobody's: put such a program before Prebuilt, as Cargo's wrapper that starts `prebuilt` |
 
 ## Build it
 

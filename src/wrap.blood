@@ -256,6 +256,7 @@ fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str)
     argv.push(w.c.target.clone())
     argv.push(if w.c.root.is_some() { w.h.p.at.clone() } else { w.c.cwd.clone() })
     argv.push(w.h.p.to.clone())
+    let from = argv.len()
     for a in if bare { prebuilt.call.bare(w.c.argv) } else { w.c.argv.clone() } { argv.push(prebuilt.call.swap(a, w.c.target, w.h.p.to)) }
     if w.c.root.is_some() { argv.push("--remap-path-prefix=${w.h.p.at}=.") }
     let env = w.h.env.clone()
@@ -266,6 +267,7 @@ fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str)
             if was.contains(w.h.p.out) { env = env.clone().set(std.text.from_utf8_lossy(e.key), prebuilt.call.swap(was, w.h.p.out, w.h.p.shared)) ?? env }
         }
     }
+    let asks = "Q ${words([a.clone() for a in argv.slice(from, argv.len())], env)}"
     let ends = prebuilt.os.Pair { read: -1, write: -1 }
     let _ = prebuilt.os.Sys.pipe(mut ends)?
     let pid = prebuilt.os.Sys.fork()?
@@ -281,7 +283,24 @@ fn Work.compile(w: Work, report: str, aloud: Aloud, bare: bool) -> (u8, str)
     let _ = prebuilt.os.Sys.close(ends.read)
     let status = prebuilt.os.Status { value: 0 }
     let _ = prebuilt.os.Sys.waitpid(pid, mut status, 0)?
+    // a queue may add something of its own to what it is asked to start, and then nobody else asks for the same
+    let told = std.sys.Fs.read_text(report) ?? ""
+    if !told.is_empty() && !told.starts_with("$asks\n") { try { prebuilt.store.put(report, OTHER)? } catch { _ => std.os.unlink_bytes_quiet(std.bytes.of_str(report)) } }
     (prebuilt.watch.ended(status.value), said)
+}
+
+/// Stands in a report when the compiler wasn't asked what we asked.
+const OTHER: str = "changed\n"
+
+/// A name for these arguments and what else a compile may depend on.
+fn words(argv: Vec<str>, env: std.sys.EnvMap) -> str {
+    let vars: Vec<str> = []
+    for e in env.entries_bytes() {
+        let name = std.text.from_utf8_lossy(e.key)
+        if !prebuilt.call.idle(name) { vars.push("$name=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    vars.sort()
+    prebuilt.store.hex(std.hash.blake3("${std.text.join(argv, "\0")}\0\0${std.text.join(vars, "\0")}"))
 }
 
 /// The report of the watcher.
@@ -295,6 +314,7 @@ fn read_report(path: str) -> Option<(Vec<(u8, str)>, bool, i64)> needs { std.sys
         if l == "whole" { break }
         if l == "N" { net = true; continue }
         let rest = l[2..l.len()].clone()
+        if l.byte(0) == 'Q' { continue }
         if l.byte(0) == 'B' { start = std.num.parse_i64(rest) ?? 0; continue }
         seen.push((l.byte(0), rest))
     }
@@ -383,6 +403,7 @@ enum Kept { Yes { lines: Vec<str>, answers: Vec<str>, state: str }, No { why: st
 /// Keeps what a compile made.
 fn Work.keep(w: Work, end: End, report: str, took: u64, patient: Option<str>) -> Kept
     needs { prebuilt.store.Disk, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+    if (std.sys.Fs.read_text(report) ?? "") == OTHER { return .No { why: "what it is started through changed what was asked" } }
     let .Some((seen, net, start)) = read_report(report) else { return .No { why: "the watcher has no report" } }
     let made: Vec<prebuilt.store.Made> = []
     let vars = variables(end.deps)
@@ -740,7 +761,7 @@ fn Work.go(w: Work, begun: u64) -> u8 needs { All } {
 /// Compiles from nothing, for one who proves what is compiled and takes nobody's word: neither a result nor the compiler's
 /// state, and it waits for nobody. What it made is everybody's. When something fails the compiler itself gets to say so.
 fn Work.gives(w: Work, begun: u64) -> u8 needs { All } {
-    if prebuilt.tidy.tight(w.s.disk) || prebuilt.tidy.tight(w.s.home) { return REFUSED }
+    if prebuilt.tidy.tight(w.s.disk, 0) || prebuilt.tidy.tight(w.s.home, 0) { return REFUSED }
     let guess = w.guess()
     let (lock, _) = hold(w.s, guess, false)
     w.make(begun, guess, lock, .None, true)
@@ -768,6 +789,14 @@ fn Work.make(w: Work, begun: u64, guess: str, lock: i32, lent: Option<str>, givi
     let child: Option<bool> = if why.is_empty() { prebuilt.os.alone([lock, w.h.k.fd]) } else { .None }
     if child == .Some(false) { return code }
     let news = ""
+    // one after the other, so that each sees what room the last one left. It is held to the end of this process
+    if giving && why.is_empty() {
+        let _ = hold(w.s, "give", child == .Some(true))
+        let size: u64 = 0
+        for f in end.files { size = size + f.1.len }
+        // the room is the check's own first
+        if prebuilt.tidy.tight(w.s.disk, size) { why = "the disk is nearly full" }
+    }
     if why.is_empty() {
         let (not, new) = w.keep_all(end, report, took, if child == .Some(true) && !giving { .Some(guess.clone()) } else { .None })
         why = not
@@ -936,6 +965,7 @@ pub fn watch(args: Vec<str>) -> u8 needs { All } {
     let root: Option<str> = if args[2] == "-" { .None } else { .Some(args[2].clone()) }
     let argv = args.slice(6, args.len())
     let env = std.sys.Env.snapshot()
+    let asked = words([a.clone() for a in argv], env)
     if prebuilt.ear.place(home(env)) is .Some(ear) {
         let others = env.get("LD_PRELOAD") ?? ""
         if prebuilt.store.exists(ear) { env = env.clone().set("LD_PRELOAD", if others.is_empty() { ear } else { "$ear:$others" }) ?? env }
@@ -946,7 +976,7 @@ pub fn watch(args: Vec<str>) -> u8 needs { All } {
             root, target: args[3].clone(), at: args[4].clone(), to: args[5].clone(), cwd: args[4].clone()
         })?
     } catch { _ => return REFUSED }
-    let out = "B $start\n"
+    let out = "Q $asked\nB $start\n"
     seen.paths.for_each { path, did => out.push("${did.letter()} $path\n") }
     if seen.net { out.push("N\n") }
     out.push("whole\n")
