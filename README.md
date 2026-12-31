@@ -151,7 +151,7 @@ If you built on more than one disk, each other disk has a folder called `.prebui
 
 ## Build it yourself
 
-It is written in [Blood](https://github.com/anomalyco/blood), a language in early pre-alpha. You need Blood 0.0.25, Clang 16 or newer, and Rust with clippy for the tests.
+It is written in [Blood](https://github.com/anomalyco/blood), a language in early pre-alpha. You need Blood 0.0.28, Clang 16 or newer, and Rust with clippy for the tests.
 
 ```sh
 git clone https://github.com/tyrannyme/prebuilt.git

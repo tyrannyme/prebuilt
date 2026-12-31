@@ -12,7 +12,7 @@ Sharing results between computers, using the network, and running a service in t
 
 ## Setup
 
-You need Linux on x86-64, Clang 16 or newer, Rust with clippy, and Blood 0.0.25. `.github/install-blood.sh` installs that version of Blood with its own installer. `blood guide` explains the language.
+You need Linux on x86-64, Clang 16 or newer, Rust with clippy, and Blood 0.0.28. `.github/install-blood.sh` installs that version of Blood with its own installer. `blood guide` explains the language.
 
 - `src/main.blood`: decides whether Cargo or a person is calling.
 - `src/wrap.blood`: one call by Cargo, from looking for a result to keeping one.
